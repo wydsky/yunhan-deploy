@@ -1,0 +1,29 @@
+# ==============================================================================
+#  云瀚生产编排（在服务器 /opt/yunhan-deploy 下由 scripts/deploy.sh 调用）
+#  - 所有容器只绑定 127.0.0.1，公网 80/443 由宿主机 nginx 统一接管
+#  - 镜像 tag 由 .env / deploy.sh 的 IMAGE_TAG 指定（commit SHA），不使用 latest
+#  - 新增应用：在 services 下追加服务，并在 docker-compose 端口表、nginx/conf.d/ 登记
+# ==============================================================================
+
+name: yunhan
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  yunhan-web:
+    image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-web:${IMAGE_TAG:?IMAGE_TAG 未设置（deploy.sh 会传入）}
+    container_name: yunhan-web
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${WEB_PORT:-10080}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging: *default-logging

@@ -1,0 +1,16 @@
+# 本地 / 服务器私有配置（.env 只在服务器 /opt/yunhan-deploy 存在，绝不入库）
+.env
+
+# 部署状态记录（服务器运行时生成）
+state/
+
+# 日志与临时文件
+*.log
+*.tmp
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini

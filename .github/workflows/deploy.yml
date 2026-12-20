@@ -1,0 +1,123 @@
+name: Deploy yunhan-web
+
+# 触发方式：
+#   1) 推送到本仓库 main 且改动了 yunhan-web 相关部署文件 → 自动构建并部署
+#      （源码固定取 gitee yunhan-web 的 main 分支）
+#   2) 手动 workflow_dispatch → 可指定 yunhan-web 的 ref（main / test / dev / commit）
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/yunhan-web/**'
+      - 'nginx/conf.d/yunhan-web.conf'
+      - 'nginx/snippets/**'
+      - 'docker-compose.yml'
+      - '.github/workflows/deploy.yml'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'yunhan-web 源码 ref（main / test / dev 或 commit）'
+        required: true
+        default: 'main'
+
+concurrency:
+  group: deploy-yunhan-web
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: 构建镜像
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: 检出部署仓库
+        uses: actions/checkout@v4
+
+      - name: 拉取 yunhan-web 源码并准备构建上下文
+        id: meta
+        env:
+          SOURCE_REF: ${{ inputs.ref || 'main' }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if ! git clone --depth 1 --branch "${SOURCE_REF}" https://gitee.com/yunhaninfo/yunhan-web.git site 2>/dev/null; then
+            git clone https://gitee.com/yunhaninfo/yunhan-web.git site
+            git -C site checkout "${SOURCE_REF}"
+          fi
+          TAG="$(git -C site rev-parse --short=12 HEAD)"
+          rm -rf site/.git
+          mkdir -p site/deploy
+          cp apps/yunhan-web/nginx.conf site/deploy/nginx.conf
+          OWNER="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${OWNER}/yunhan-web" >> "$GITHUB_OUTPUT"
+          echo "构建镜像：ghcr.io/${OWNER}/yunhan-web:${TAG}"
+
+      - name: 登录 GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 构建并推送镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: ./site
+          file: ./apps/yunhan-web/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+          labels: |
+            org.opencontainers.image.revision=${{ steps.meta.outputs.tag }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+  deploy:
+    name: 部署到服务器
+    needs: build
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: 检出部署仓库
+        uses: actions/checkout@v4
+
+      - name: 配置 SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          set -euo pipefail
+          [ -n "${SSH_PRIVATE_KEY}" ] || { echo "缺少 secret: DEPLOY_SSH_KEY" >&2; exit 1; }
+          [ -n "${SSH_HOST}" ] || { echo "缺少 secret: DEPLOY_HOST" >&2; exit 1; }
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "${SSH_PRIVATE_KEY}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "${SSH_PORT:-22}" -H "${SSH_HOST}" >> ~/.ssh/known_hosts
+
+      - name: 同步部署文件到服务器
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'root' }}
+        run: |
+          set -euo pipefail
+          rsync -az --delete \
+            --exclude '.git' --exclude '.env' --exclude 'state' \
+            -e "ssh -p ${SSH_PORT:-22} -i ~/.ssh/deploy_key" \
+            ./ "${SSH_USER}@${SSH_HOST}:/opt/yunhan-deploy/"
+
+      - name: 执行部署脚本
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'root' }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+            "cd /opt/yunhan-deploy && sudo bash scripts/deploy.sh yunhan-web ${TAG}"
