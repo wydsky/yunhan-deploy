@@ -3,8 +3,11 @@
 #  首次签发 Let's Encrypt 证书（webroot 方式）
 #  依赖：nginx 已运行、80 端口可达、域名已解析到本机
 #
-#  用法：sudo ./scripts/setup-ssl.sh www.yunhanxx.com
-#  邮箱取 .env 的 ACME_EMAIL
+#  用法：sudo ./scripts/setup-ssl.sh <域名>
+#  例：  sudo ./scripts/setup-ssl.sh www.yunhanxx.com
+#        sudo ./scripts/setup-ssl.sh admin.yunhanxx.com
+#        sudo ./scripts/setup-ssl.sh spar.yunhanxx.com
+#  每个域名单独执行一次；邮箱取 .env 的 ACME_EMAIL
 # ==============================================================================
 set -euo pipefail
 

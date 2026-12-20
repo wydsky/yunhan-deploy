@@ -73,6 +73,10 @@ cat <<'DONE'
 下一步：
   1) 把本仓库放到 /opt/yunhan-deploy（git clone 或 rsync），并把目录属主改为部署用户
   2) cp .env.example .env 并填写 IMAGE_REGISTRY；设置 ACME_EMAIL
-  3) sudo ./scripts/setup-ssl.sh www.yunhanxx.com       # 首次签发证书
-  4) 触发 GitHub Actions，或手动：sudo ./scripts/deploy.sh yunhan-web <tag>
+  3) 首次签发证书（每个域名一次，先确保 DNS 已解析到本机）：
+     sudo ./scripts/setup-ssl.sh www.yunhanxx.com
+     sudo ./scripts/setup-ssl.sh admin.yunhanxx.com
+     sudo ./scripts/setup-ssl.sh spar.yunhanxx.com
+  4) 触发 GitHub Actions（Deploy yunhan-web / Deploy yunhan-admin / Deploy yunhan-spar），
+     或手动：sudo ./scripts/deploy.sh <app> <tag>
 DONE

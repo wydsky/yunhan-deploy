@@ -1,0 +1,145 @@
+name: Deploy yunhan-admin
+
+# 触发方式：
+#   1) 推送到本仓库 main 且改动了 yunhan-admin 相关部署文件 → 自动构建并部署
+#      （源码固定取 gitee yunhan-admin 的 main 分支）
+#   2) 手动 workflow_dispatch → 可指定 yunhan-admin 的 ref（main / test / dev / commit）
+#
+# 镜像：ghcr.io/<owner>/yunhan-admin-api:<commit SHA 12位>
+#       ghcr.io/<owner>/yunhan-admin-web:<commit SHA 12位>
+# 构建用源仓库自带的 deploy/Dockerfile.backend / deploy/Dockerfile.frontend。
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'nginx/conf.d/yunhan-admin.conf'
+      - 'initdb/postgres/sql/admin/**'
+      - 'nginx/snippets/**'
+      - 'docker-compose.yml'
+      - '.github/workflows/deploy-admin.yml'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'yunhan-admin 源码 ref（main / test / dev 或 commit）'
+        required: true
+        default: 'main'
+
+concurrency:
+  group: deploy-yunhan-admin
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: 构建镜像（api + web）
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: 检出部署仓库
+        uses: actions/checkout@v4
+
+      - name: 拉取 yunhan-admin 源码
+        id: meta
+        env:
+          SOURCE_REF: ${{ inputs.ref || 'main' }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if ! git clone --depth 1 --branch "${SOURCE_REF}" https://gitee.com/yunhaninfo/yunhan-admin.git src 2>/dev/null; then
+            rm -rf src
+            git clone https://gitee.com/yunhaninfo/yunhan-admin.git src
+            git -C src checkout "${SOURCE_REF}"
+          fi
+          TAG="$(git -C src rev-parse --short=12 HEAD)"
+          rm -rf src/.git
+          OWNER="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "registry=ghcr.io/${OWNER}" >> "$GITHUB_OUTPUT"
+          echo "构建镜像：ghcr.io/${OWNER}/yunhan-admin-{api,web}:${TAG}"
+
+      - name: 登录 GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 准备 Buildx（启用 GHA 构建缓存）
+        uses: docker/setup-buildx-action@v3
+
+      - name: 构建并推送后端镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: ./src
+          file: ./src/deploy/Dockerfile.backend
+          push: true
+          tags: ${{ steps.meta.outputs.registry }}/yunhan-admin-api:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha,scope=yunhan-admin-api
+          cache-to: type=gha,mode=max,scope=yunhan-admin-api,ignore-error=true
+          labels: |
+            org.opencontainers.image.revision=${{ steps.meta.outputs.tag }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+      - name: 构建并推送前端镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: ./src
+          file: ./src/deploy/Dockerfile.frontend
+          push: true
+          tags: ${{ steps.meta.outputs.registry }}/yunhan-admin-web:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha,scope=yunhan-admin-web
+          cache-to: type=gha,mode=max,scope=yunhan-admin-web,ignore-error=true
+          labels: |
+            org.opencontainers.image.revision=${{ steps.meta.outputs.tag }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+  deploy:
+    name: 部署到服务器
+    needs: build
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: 检出部署仓库
+        uses: actions/checkout@v4
+
+      - name: 配置 SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          set -euo pipefail
+          [ -n "${SSH_PRIVATE_KEY}" ] || { echo "缺少 secret: DEPLOY_SSH_KEY" >&2; exit 1; }
+          [ -n "${SSH_HOST}" ] || { echo "缺少 secret: DEPLOY_HOST" >&2; exit 1; }
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "${SSH_PRIVATE_KEY}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "${SSH_PORT:-22}" -H "${SSH_HOST}" >> ~/.ssh/known_hosts
+
+      - name: 同步部署文件到服务器
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'root' }}
+        run: |
+          set -euo pipefail
+          rsync -az --delete \
+            --exclude '.git' --exclude '.env' --exclude 'state' \
+            -e "ssh -p ${SSH_PORT:-22} -i ~/.ssh/deploy_key" \
+            ./ "${SSH_USER}@${SSH_HOST}:/opt/yunhan-deploy/"
+
+      - name: 执行部署脚本
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'root' }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+            "cd /opt/yunhan-deploy && sudo bash scripts/deploy.sh yunhan-admin ${TAG}"

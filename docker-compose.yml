@@ -1,8 +1,20 @@
 # ==============================================================================
 #  云瀚生产编排（在服务器 /opt/yunhan-deploy 下由 scripts/deploy.sh 调用）
-#  - 所有容器只绑定 127.0.0.1，公网 80/443 由宿主机 nginx 统一接管
-#  - 镜像 tag 由 .env / deploy.sh 的 IMAGE_TAG 指定（commit SHA），不使用 latest
-#  - 新增应用：在 services 下追加服务，并在 docker-compose 端口表、nginx/conf.d/ 登记
+# ------------------------------------------------------------------------------
+#  - 所有容器端口只绑定 127.0.0.1，公网 80/443 由宿主机 nginx 统一接管并终结 TLS
+#  - 镜像 tag 由 deploy.sh 以环境变量 IMAGE_TAG 传入（源码 commit SHA 12 位），
+#    禁止使用 latest；版本记录在 state/<app>.current / .previous / .history
+#  - 当前纳管：
+#      yunhan-web    -> www.yunhanxx.com   127.0.0.1:10080
+#      yunhan-admin  -> admin.yunhanxx.com 127.0.0.1:10081  (admin-api + admin-web)
+#      yunhan-spar   -> spar.yunhanxx.com  127.0.0.1:10082  (spar-api + spar-web)
+#  - 共享基础设施：
+#      postgres 17   -> yunhan_admin / yunhan_spar 两个库（首次初始化由 initdb 导入）
+#      redis 7       -> admin 用 db 0，spar 用 db 1
+#
+#  单应用部署：
+#    deploy.sh 只对目标应用执行 `docker compose up -d <services>`，
+#    依赖的 postgres/redis 已运行时不会被重启。
 # ==============================================================================
 
 name: yunhan
@@ -13,7 +25,25 @@ x-logging: &default-logging
     max-size: "10m"
     max-file: "3"
 
+networks:
+  yunhan-net:
+    name: yunhan-net
+    driver: bridge
+
+volumes:
+  postgres-data:
+    name: yunhan-postgres-data
+  redis-data:
+    name: yunhan-redis-data
+  admin-upload:
+    name: yunhan-admin-upload
+  spar-upload:
+    name: yunhan-spar-upload
+
 services:
+  # ===========================================================================
+  # yunhan-web —— 企业官网静态站（nginx:1.29-alpine）
+  # ===========================================================================
   yunhan-web:
     image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-web:${IMAGE_TAG:?IMAGE_TAG 未设置（deploy.sh 会传入）}
     container_name: yunhan-web
@@ -26,4 +56,272 @@ services:
       timeout: 3s
       retries: 3
       start_period: 5s
+    logging: *default-logging
+
+  # ===========================================================================
+  # postgres —— 共享 PostgreSQL 17（yunhan-admin / yunhan-spar 各用一个库）
+  # ---------------------------------------------------------------------------
+  # 首次启动（数据卷为空）时执行 initdb/postgres/01-init-databases.sh：
+  #   1) 把 initdb/postgres/sql/admin/*.sql 导入 ${ADMIN_DB_NAME}
+  #   2) 创建 ${SPAR_DB_NAME} 并把 sql/spar/*.sql 导入
+  # 数据卷已有数据时不会重复执行；后续变更请用迁移/手工 SQL，不要依赖本脚本。
+  #
+  # 内存限制：4G 机器上给 PG 约 250~400MB，避免和两个 Rust 后端抢内存。
+  # ===========================================================================
+  postgres:
+    image: postgres:17-alpine
+    container_name: yunhan-postgres
+    restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-128MB}
+      - -c
+      - max_connections=${POSTGRES_MAX_CONNECTIONS:-100}
+      - -c
+      - work_mem=4MB
+    environment:
+      POSTGRES_DB: ${ADMIN_DB_NAME:-yunhan_admin}
+      POSTGRES_USER: ${POSTGRES_USER:-yunhan}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?未设置 POSTGRES_PASSWORD（在 .env 填写，建议 openssl rand -hex 24）}
+      ADMIN_DB_NAME: ${ADMIN_DB_NAME:-yunhan_admin}
+      SPAR_DB_NAME: ${SPAR_DB_NAME:-yunhan_spar}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./initdb/postgres:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-15432}:5432"
+    networks:
+      - yunhan-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    logging: *default-logging
+
+  # ===========================================================================
+  # redis —— 共享 Redis 7（验证码 / 令牌黑名单 / 限流）
+  #   admin 使用 db 0，spar 使用 db 1；两者 key_prefix 本身也不同
+  #   maxmemory 默认 128mb，策略保持默认 noeviction：宁可写入报错，也不静默
+  #   驱逐令牌黑名单/验证码数据
+  # ===========================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: yunhan-redis
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?未设置 REDIS_PASSWORD（在 .env 填写，建议 openssl rand -hex 24）}
+      TZ: ${TZ:-Asia/Shanghai}
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD:?未设置 REDIS_PASSWORD}
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - ${REDIS_MAXMEMORY:-128mb}
+    volumes:
+      - redis-data:/data
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-16379}:6379"
+    networks:
+      - yunhan-net
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    logging: *default-logging
+
+  # ===========================================================================
+  # yunhan-admin（管理平台）
+  #   admin-web(Nginx:80 -> 127.0.0.1:10081) --/api/--> admin-api(Rust:8080)
+  #   admin-api -> postgres/yunhan_admin + redis/0
+  # ===========================================================================
+  # 上传卷属主初始化（一次性）：backend 以 uid 10001 运行，frontend nginx worker
+  # 是 uid 101。named volume 首次挂载时若被 web 抢先生成 101:101，backend 会
+  # Permission denied。这里统一 chown 给 10001 并确保目录可读（755/644）。
+  admin-upload-init:
+    image: alpine:3.20
+    container_name: yunhan-admin-upload-init
+    user: "0:0"
+    restart: "no"
+    command:
+      - sh
+      - -c
+      - "mkdir -p /app/data/upload && chown -R 10001:10001 /app/data/upload && chmod 0755 /app/data/upload"
+    volumes:
+      - admin-upload:/app/data/upload
+    networks: []
+    logging: *default-logging
+
+  admin-api:
+    image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-admin-api:${IMAGE_TAG:?IMAGE_TAG 未设置（deploy.sh 会传入）}
+    container_name: yunhan-admin-api
+    restart: unless-stopped
+    environment:
+      SERVER_HOST: 0.0.0.0
+      SERVER_PORT: 8080
+      YUNHAN_ENV: prod
+      DATABASE_URL: postgres://${POSTGRES_USER:-yunhan}:${POSTGRES_PASSWORD}@postgres:5432/${ADMIN_DB_NAME:-yunhan_admin}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      JWT_SECRET: ${ADMIN_JWT_SECRET:?未设置 ADMIN_JWT_SECRET（openssl rand -hex 32）}
+      JWT_EXPIRE_MINUTES: ${ADMIN_JWT_EXPIRE_MINUTES:-720}
+      CAPTCHA_ENABLED: ${ADMIN_CAPTCHA_ENABLED:-true}
+      CORS_ALLOWED_ORIGINS: ${ADMIN_CORS_ALLOWED_ORIGINS:-https://admin.yunhanxx.com}
+      UPLOAD_DIR: /app/data/upload
+      RUST_LOG: ${ADMIN_RUST_LOG:-info}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      # 与 admin-web 共享上传目录（web 侧只读挂载 /var/www/upload）
+      - admin-upload:/app/data/upload
+    networks:
+      - yunhan-net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      admin-upload-init:
+        condition: service_completed_successfully
+    healthcheck:
+      # /health 探测数据库 + 缓存；依赖异常返回 503，curl -f 视为失败
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    logging: *default-logging
+
+  admin-web:
+    image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-admin-web:${IMAGE_TAG:?IMAGE_TAG 未设置（deploy.sh 会传入）}
+    container_name: yunhan-admin-web
+    restart: unless-stopped
+    environment:
+      # 容器内 nginx 模板（/etc/nginx/templates/default.conf.template）据此反代 /api/
+      BACKEND_UPSTREAM: admin-api:8080
+      CLIENT_MAX_BODY_SIZE: 20m
+      PROXY_READ_TIMEOUT: 300s
+      PROXY_SEND_TIMEOUT: 300s
+      GZIP_LEVEL: 6
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "127.0.0.1:${ADMIN_WEB_PORT:-10081}:80"
+    volumes:
+      - admin-upload:/var/www/upload:ro
+    networks:
+      - yunhan-net
+    depends_on:
+      admin-api:
+        condition: service_healthy
+      admin-upload-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging: *default-logging
+
+  # ===========================================================================
+  # yunhan-spar（SaaS 平台基座）
+  #   spar-web(Nginx:80 -> 127.0.0.1:10082) --/api/--> spar-api(Rust:8080)
+  #   spar-api -> postgres/yunhan_spar + redis/1
+  # ===========================================================================
+  spar-upload-init:
+    image: alpine:3.20
+    container_name: yunhan-spar-upload-init
+    user: "0:0"
+    restart: "no"
+    command:
+      - sh
+      - -c
+      - "mkdir -p /app/data/upload && chown -R 10001:10001 /app/data/upload && chmod 0755 /app/data/upload"
+    volumes:
+      - spar-upload:/app/data/upload
+    networks: []
+    logging: *default-logging
+
+  spar-api:
+    image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-spar-api:${IMAGE_TAG:?IMAGE_TAG 未设置（deploy.sh 会传入）}
+    container_name: yunhan-spar-api
+    restart: unless-stopped
+    environment:
+      SERVER_HOST: 0.0.0.0
+      SERVER_PORT: 8080
+      YUNHAN_ENV: prod
+      DATABASE_URL: postgres://${POSTGRES_USER:-yunhan}:${POSTGRES_PASSWORD}@postgres:5432/${SPAR_DB_NAME:-yunhan_spar}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+      JWT_SECRET: ${SPAR_JWT_SECRET:?未设置 SPAR_JWT_SECRET（openssl rand -hex 32）}
+      JWT_EXPIRE_MINUTES: ${SPAR_JWT_EXPIRE_MINUTES:-720}
+      CAPTCHA_ENABLED: ${SPAR_CAPTCHA_ENABLED:-true}
+      CORS_ALLOWED_ORIGINS: ${SPAR_CORS_ALLOWED_ORIGINS:-https://spar.yunhanxx.com}
+      UPLOAD_DIR: /app/data/upload
+      RUST_LOG: ${SPAR_RUST_LOG:-info}
+      TZ: ${TZ:-Asia/Shanghai}
+      # 邮件 / 短信里的链接前缀（留空会用项目默认的 127.0.0.1，生产必须填）
+      WEB_BASE_URL: ${SPAR_WEB_BASE_URL:-https://spar.yunhanxx.com}
+      # 通知通道：留空 = 未配置（通知记为「已抑制」，不假装发送成功）
+      SMTP_HOST: ${SPAR_SMTP_HOST:-}
+      SMTP_PORT: ${SPAR_SMTP_PORT:-465}
+      SMTP_USERNAME: ${SPAR_SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SPAR_SMTP_PASSWORD:-}
+      SMTP_FROM: ${SPAR_SMTP_FROM:-}
+      SMTP_FROM_NAME: ${SPAR_SMTP_FROM_NAME:-云瀚}
+      SMTP_TLS: ${SPAR_SMTP_TLS:-tls}
+      SMS_ENDPOINT: ${SPAR_SMS_ENDPOINT:-}
+      SMS_TOKEN: ${SPAR_SMS_TOKEN:-}
+      SMS_SIGN: ${SPAR_SMS_SIGN:-}
+    volumes:
+      - spar-upload:/app/data/upload
+    networks:
+      - yunhan-net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      spar-upload-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    logging: *default-logging
+
+  spar-web:
+    image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-spar-web:${IMAGE_TAG:?IMAGE_TAG 未设置（deploy.sh 会传入）}
+    container_name: yunhan-spar-web
+    restart: unless-stopped
+    environment:
+      BACKEND_UPSTREAM: spar-api:8080
+      CLIENT_MAX_BODY_SIZE: 20m
+      PROXY_READ_TIMEOUT: 300s
+      PROXY_SEND_TIMEOUT: 300s
+      GZIP_LEVEL: 6
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "127.0.0.1:${SPAR_WEB_PORT:-10082}:80"
+    volumes:
+      - spar-upload:/var/www/upload:ro
+    networks:
+      - yunhan-net
+    depends_on:
+      spar-api:
+        condition: service_healthy
+      spar-upload-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     logging: *default-logging
