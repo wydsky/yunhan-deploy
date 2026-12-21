@@ -8,13 +8,10 @@ on:
   workflow_dispatch:
     inputs:
       app:
-        description: '要回滚的应用'
+        description: '要回滚的应用（apps.conf 中注册的应用名，如 yunhan-web / yunhan-admin / yunhan-spar）'
         required: true
-        type: choice
-        options:
-          - yunhan-web
-          - yunhan-admin
-          - yunhan-spar
+        default: 'yunhan-web'
+        type: string
       tag:
         description: '目标镜像 tag（12 位 commit SHA；留空 = 回滚到上一版本 state/<app>.previous）'
         required: false
@@ -56,6 +53,15 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          # 输入只允许小写字母数字与连字符；tag 只允许十六进制 SHA（7~40 位），防止命令注入
+          if ! printf '%s' "${APP}" | grep -qE '^[a-z0-9][a-z0-9-]*$'; then
+            echo "非法应用名：${APP}（只能用小写字母、数字、连字符）" >&2
+            exit 1
+          fi
+          if [ -n "${TAG}" ] && ! printf '%s' "${TAG}" | grep -qE '^[0-9a-f]{7,40}$'; then
+            echo "非法 tag：${TAG}（应为 7~40 位十六进制 commit SHA，或留空）" >&2
+            exit 1
+          fi
           if [ -n "${TAG}" ]; then
             ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
               "cd /opt/yunhan-deploy && bash scripts/rollback.sh ${APP} ${TAG}"

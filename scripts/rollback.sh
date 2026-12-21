@@ -23,6 +23,10 @@ if [ -z "$APP" ]; then
   echo "用法：$0 <app> [tag]" >&2
   exit 1
 fi
+if ! printf '%s' "$APP" | grep -qE '^[a-z0-9][a-z0-9-]*$'; then
+  echo "非法应用名：${APP}（只能用小写字母、数字、连字符；可用应用见 apps.conf）" >&2
+  exit 1
+fi
 
 if [ -z "$TARGET_TAG" ]; then
   if [ ! -f "state/${APP}.previous" ]; then

@@ -11,9 +11,11 @@
 #         nginx -t  /  systemctl reload nginx
 #    6) UFW 放行 22/80/443、2G swap、certbot 续期 reload 钩子
 #
-#  用法（先 clone 本仓库到 /opt/yunhan-deploy，再执行）：
-#    sudo DEPLOY_PUBKEY="$(cat ~/.ssh/yunhan_deploy.pub)" bash ./scripts/bootstrap.sh
-#    （不传公钥也行，之后按 README 手动写入 deploy 的 authorized_keys）
+#  用法（先 clone 本仓库到 /opt/yunhan-deploy，以 root 在 /opt/yunhan-deploy 下执行）：
+#    cd /opt/yunhan-deploy
+#    DEPLOY_PUBKEY='<部署公钥整行>' bash ./scripts/bootstrap.sh
+#    （不传公钥也行，之后按 README 手动写入 deploy 的 authorized_keys；
+#      详细步骤见 docs/首次上线操作手册.md）
 #
 #  ⚠️ 本脚本只用于首次初始化。之后所有变更（代码、配置、镜像）一律走
 #     GitHub Actions；服务器上唯一允许的手工改动是 /opt/yunhan-deploy/.env。
@@ -21,7 +23,7 @@
 set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
-  echo "首次初始化需要 root：sudo DEPLOY_PUBKEY=\"...\" bash $0" >&2
+  echo "首次初始化需要 root：sudo DEPLOY_PUBKEY='...' bash $0" >&2
   exit 1
 fi
 
@@ -36,7 +38,7 @@ if [ ! -f "${DEPLOY_ROOT}/scripts/deploy.sh" ]; then
   echo "!! ${DEPLOY_ROOT} 里没有本仓库（缺 scripts/deploy.sh）" >&2
   echo "   请先 clone 再运行本脚本：" >&2
   echo "   git clone https://github.com/wydsky/yunhan-deploy.git ${DEPLOY_ROOT}" >&2
-  echo "   cd ${DEPLOY_ROOT} && sudo DEPLOY_PUBKEY=\"...\" bash ./scripts/bootstrap.sh" >&2
+  echo "   cd ${DEPLOY_ROOT} && DEPLOY_PUBKEY='<部署公钥整行>' bash ./scripts/bootstrap.sh" >&2
   exit 1
 fi
 

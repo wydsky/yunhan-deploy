@@ -13,6 +13,15 @@
 >    以 `deploy` 身份编辑，权限 `600`；rsync 不会覆盖它。
 > 5. 回滚同样走 Actions（`Rollback` workflow），不在服务器上手工切版本。
 
+## 文档导航
+
+| 你是要…… | 看这份 |
+|---|---|
+| **第一次上线（运维小白照做）**：每一步在哪台机器、用哪个用户、在哪个目录、敲什么命令、预期输出、报错怎么办 | [docs/首次上线操作手册.md](docs/首次上线操作手册.md) |
+| **新增一个项目（含新域名和证书）**：只需改 5 个文件，无需改部署脚本 | [docs/新增应用操作手册.md](docs/新增应用操作手册.md) |
+| 服务器资源 / 端口 / 安全基线 / 目录规划 | [docs/服务器规划.md](docs/服务器规划.md) |
+| 本文档（原理、变更规则、数据库、回滚） | README（当前页） |
+
 ## 当前纳管
 
 | 应用 | 源码（Gitee） | 域名 | 宿主机端口 | 容器 | 数据库 |
@@ -71,6 +80,8 @@
 │   ├── deploy-spar.yml            # yunhan-spar：构建 api + web 两个镜像并部署
 │   └── rollback.yml               # 手动 dispatch：回滚某个应用到上一版本或指定 tag
 ├── docker-compose.yml             # 生产编排（全部只绑 127.0.0.1）
+├── apps.conf                      # 应用注册表：app|services|域名|端口变量|默认端口|健康检查路径
+│                                  #   deploy.sh 与 setup-ssl.sh 按它识别应用；新增应用只追加一行
 ├── .env.example                   # 环境配置模板（真实 .env 只在服务器，绝不入库）
 ├── apps/
 │   └── yunhan-web/
@@ -95,6 +106,8 @@
 │   ├── deploy.sh                  # 部署（deploy 用户）：拉镜像 → 起容器 → 健康检查 → nginx 重载 → 记录版本
 │   └── rollback.sh                # 回滚到上一版本（由 Rollback workflow 调用）
 └── docs/
+    ├── 首次上线操作手册.md        # 面向小白：逐步照做（用户/目录/命令/预期输出/排错）
+    ├── 新增应用操作手册.md        # 接入新项目 / 新域名 / 新证书的完整步骤（含脚本化复制命令）
     └── 服务器规划.md              # 4 核 4G 单机的资源/端口/安全规划
 ```
 
@@ -114,13 +127,21 @@
 
 ## 首次上线（一次性）
 
+> 📖 **第一次操作请直接看 [docs/首次上线操作手册.md](docs/首次上线操作手册.md)**：
+> 每一条命令都写明了「哪台机器 · 哪个用户 · 哪个目录」，附预期输出和常见报错处理。
+> 下面是流程概览，供复习时快速查阅。
+
 ### 0. 前置
 
 - 服务器：Ubuntu 22.04 / 24.04，公网 IP，当前可用 root（或 sudo 用户）SSH 登录
 - DNS：以下三条 A 记录都指向服务器 IP
   - `www.yunhanxx.com`、`admin.yunhanxx.com`、`spar.yunhanxx.com`
 - 腾讯云安全组 / UFW 放行 22 / 80 / 443
-- GitHub 仓库：`https://github.com/wydsky/yunhan-deploy`（public）
+- GitHub 仓库：`https://github.com/wydsky/yunhan-deploy`
+  - **建议设为 Public**（仓库不含任何密钥），这样下面服务器 `git clone` 可以直接匿名克隆
+  - 若保持 Private：clone 改用带访问令牌的地址
+    `https://<GitHub用户名>:<有 repo 读权限的 PAT>@github.com/wydsky/yunhan-deploy.git`
+    （或给服务器配 deploy key），并注意不要把带 token 的地址写进文档/日志
 
 ### 1. 本地生成部署密钥（管理员电脑执行一次）
 
@@ -144,7 +165,7 @@ cd /opt/yunhan-deploy
 # ② 初始化：装软件 + 创建 deploy 用户（锁定密码、加入 docker 组、写入公钥）
 #    + 目录归属 + sudoers 白名单 + ufw + swap
 #    把上一行输出的公钥内容整段贴进 DEPLOY_PUBKEY
-sudo DEPLOY_PUBKEY='ssh-ed25519 AAAA... github-actions@yunhan-deploy' bash ./scripts/bootstrap.sh
+DEPLOY_PUBKEY='ssh-ed25519 AAAA... github-actions@yunhan-deploy' bash ./scripts/bootstrap.sh
 ```
 
 `bootstrap.sh` 会创建/配置：
@@ -346,10 +367,10 @@ docker run --rm -v yunhan-admin-upload:/data -v /var/backups/yunhan:/backup alpi
 
 ## 回滚
 
-走 GitHub Actions：**Actions → `Rollback` → Run workflow**，选应用（`yunhan-web` / `yunhan-admin` / `yunhan-spar`）：
+走 GitHub Actions：**Actions → `Rollback` → Run workflow**，`app` 填应用名（`yunhan-web` / `yunhan-admin` / `yunhan-spar` 或以后 `apps.conf` 注册的新应用）：
 
 - `tag` 留空 = 回滚到 `state/<app>.previous`（上一个成功版本）
-- `tag` 填历史镜像 tag（12 位 commit SHA）= 切换到指定版本
+- `tag` 填历史镜像 tag（7~40 位十六进制 commit SHA，一般填 12 位）= 切换到指定版本
 
 回滚与部署共用同一并发组（`deploy-<app>`），不会互相打架；回滚同样会走健康检查与 nginx 重载。
 当前/上一版本记录在 `state/<app>.current`、`state/<app>.previous`，历史在 `state/<app>.history`。
@@ -357,16 +378,26 @@ docker run --rm -v yunhan-admin-upload:/data -v /var/backups/yunhan:/backup alpi
 
 ---
 
-## 接入新应用
+## 接入新应用（可扩展性）
 
-1. 决定镜像来源：复用源码仓库的 Dockerfile，或在本仓库 `apps/<app>/` 放 `Dockerfile`
-2. `docker-compose.yml`：新增 service，端口按 `docs/服务器规划.md` 的分配表
-3. `nginx/conf.d/<app>.conf`：站点配置（复制 `yunhan-web.conf` 或 `yunhan-admin.conf` 改域名 / 上游端口 / 证书路径）
-4. 复制 `.github/workflows/deploy.yml` → `deploy-<app>.yml`，改应用名、源码地址、路径过滤（SSH 用户保持 `deploy`）
-5. `scripts/deploy.sh` 的 `case` 增加该应用的 service 列表、域名、端口、健康检查路径
-6. `scripts/setup-ssl.sh` 的 `case` 增加域名 → 站点配置映射；`rollback.yml` 的 `options` 增加该应用
-7. `.env.example` 增加端口与密钥变量
-8. 参考 admin / spar：多容器应用要写好 `depends_on` 健康检查与共享卷
+> 📖 完整步骤（含可直接复制的 `sed` 命令、compose/nginx/workflow 模板、新域名证书）见
+> [docs/新增应用操作手册.md](docs/新增应用操作手册.md)。下面是机制说明。
+
+新增应用**不需要改 `scripts/deploy.sh`、`scripts/setup-ssl.sh`、`scripts/rollback.sh`、`rollback.yml`**：
+`deploy.sh` 与 `setup-ssl.sh` 都从 **`apps.conf`**（应用注册表）读取配置，`rollback.yml` 的 `app` 是自由输入（按应用名调用）。
+
+新增一个项目（示例 `yunhan-orderly` / `orderly.yunhanxx.com` / 端口 10083）需要动 5 个地方：
+
+| # | 文件 | 做什么 |
+|---|---|---|
+| 1 | `apps.conf` | 追加一行：`yunhan-orderly\|orderly-api orderly-web\|orderly.yunhanxx.com\|ORDERLY_WEB_PORT\|10083\|/api/health` |
+| 2 | `docker-compose.yml` | 新增 service（端口只绑 `127.0.0.1`；双容器参考 `admin-api`/`admin-web`） |
+| 3 | `nginx/conf.d/yunhan-orderly.conf` | 复制 `yunhan-admin.conf` 改域名 / 证书路径 / 反代端口（`sed` 一行生成） |
+| 4 | `.github/workflows/deploy-yunhan-orderly.yml` | 复制 `deploy-admin.yml`（双镜像）或 `deploy.yml`（单镜像）改名（`sed` 一行生成） |
+| 5 | `.env.example` + 服务器 `.env` | 补端口变量（`ORDERLY_WEB_PORT=10083`）与新应用密钥变量 |
+
+服务器侧只需 3 步（详见手册）：DNS 加 A 记录 → root 执行一次 `./scripts/setup-ssl.sh <新域名>`
+（自动签证书 + 建 nginx 符号链接）→ 以 deploy 补 `.env` 并在 Actions 触发新 workflow。
 
 ## 本地自检
 
@@ -376,6 +407,8 @@ IMAGE_REGISTRY=ghcr.io/wydsky IMAGE_TAG=abc123 \
 POSTGRES_PASSWORD=x REDIS_PASSWORD=x ADMIN_JWT_SECRET=x SPAR_JWT_SECRET=x \
   docker compose --env-file .env.example config >/dev/null
 python -c "import yaml,glob; [yaml.safe_load(open(f,encoding='utf-8')) for f in glob.glob('.github/workflows/*.yml')]"
+# 应用注册表自检：每行 6 个字段，前两列 app/services 不为空，nginx/conf.d/<app>.conf 存在
+awk -F'|' '!/^#/ && NF {print $1, NF, ($4 ~ /^[A-Z_]+$/) ? "portvar-ok" : "bad-portvar", ($6 ~ /^\//) ? "health-ok" : "bad-health"}' apps.conf
 ```
 
 服务器规划（4 核 4G 资源预算、端口表、数据库与备份、安全基线）见 [docs/服务器规划.md](docs/服务器规划.md)。

@@ -55,31 +55,42 @@ set -a
 . ./.env
 set +a
 
-# 应用 → 服务列表 / 域名 / 健康检查端点
-case "${APP}" in
-  yunhan-web)
-    SERVICES=(yunhan-web)
-    DOMAIN="www.yunhanxx.com"
-    PORT="${WEB_PORT:-10080}"
-    HEALTH_PATH="/"
-    ;;
-  yunhan-admin)
-    SERVICES=(admin-api admin-web)
-    DOMAIN="admin.yunhanxx.com"
-    PORT="${ADMIN_WEB_PORT:-10081}"
-    HEALTH_PATH="/api/health"
-    ;;
-  yunhan-spar)
-    SERVICES=(spar-api spar-web)
-    DOMAIN="spar.yunhanxx.com"
-    PORT="${SPAR_WEB_PORT:-10082}"
-    HEALTH_PATH="/api/health"
-    ;;
-  *)
-    echo "未知应用：${APP:-（空）}。可用：yunhan-web / yunhan-admin / yunhan-spar" >&2
-    exit 1
-    ;;
-esac
+# 从 apps.conf（应用注册表）读取：services / domain / port_var / default_port / health_path
+# 新增应用只需在 apps.conf 追加一行，无需修改本脚本
+APPS_CONF="${ROOT_DIR}/apps.conf"
+APP_SERVICES=""
+APP_DOMAIN=""
+APP_PORT_VAR=""
+APP_PORT_DEFAULT=""
+APP_HEALTH_PATH=""
+if [ -f "$APPS_CONF" ]; then
+  while IFS='|' read -r _app _services _domain _port_var _port_default _health; do
+    case "$_app" in
+      ''|'#'*) continue ;;
+    esac
+    if [ "$_app" = "$APP" ]; then
+      APP_SERVICES="$_services"
+      APP_DOMAIN="$_domain"
+      APP_PORT_VAR="$_port_var"
+      APP_PORT_DEFAULT="$_port_default"
+      APP_HEALTH_PATH="$_health"
+      break
+    fi
+  done < "$APPS_CONF"
+fi
+if [ -z "$APP_SERVICES" ] || [ -z "$APP_DOMAIN" ]; then
+  echo "未知应用：${APP:-（空）}。可用应用（apps.conf）：" >&2
+  sed -n 's/^\([a-z0-9][a-z0-9-]*\)|.*/  - \1/p' "$APPS_CONF" >&2 2>/dev/null || true
+  exit 1
+fi
+read -r -a SERVICES <<< "$APP_SERVICES"
+DOMAIN="$APP_DOMAIN"
+if [ -n "$APP_PORT_VAR" ]; then
+  PORT="${!APP_PORT_VAR:-$APP_PORT_DEFAULT}"
+else
+  PORT="$APP_PORT_DEFAULT"
+fi
+HEALTH_PATH="$APP_HEALTH_PATH"
 
 if [ -z "$TAG" ]; then
   TAG="${IMAGE_TAG:-}"

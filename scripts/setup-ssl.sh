@@ -13,6 +13,8 @@
 #    sudo ./scripts/setup-ssl.sh www.yunhanxx.com
 #    sudo ./scripts/setup-ssl.sh admin.yunhanxx.com
 #    sudo ./scripts/setup-ssl.sh spar.yunhanxx.com
+#    新增应用/新域名：先在 apps.conf 注册域名（app|...|新域名|...|...），
+#    并在 nginx/conf.d/<app>.conf 写好 server_name，再执行本脚本即可
 #  依赖：nginx 已运行、80 端口可达、域名已解析到本机；邮箱取 .env 的 ACME_EMAIL
 # ==============================================================================
 set -euo pipefail
@@ -26,15 +28,28 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-case "$DOMAIN" in
-  www.yunhanxx.com)   APP_CONF="yunhan-web.conf" ;;
-  admin.yunhanxx.com) APP_CONF="yunhan-admin.conf" ;;
-  spar.yunhanxx.com)  APP_CONF="yunhan-spar.conf" ;;
-  *)
-    echo "未知域名：${DOMAIN}（支持 www.yunhanxx.com / admin.yunhanxx.com / spar.yunhanxx.com）" >&2
-    exit 1
-    ;;
-esac
+# 通过 apps.conf 把域名映射到 nginx/conf.d/<app>.conf（新增应用无需改本脚本）
+APPS_CONF="${ROOT_DIR}/apps.conf"
+APP_CONF=""
+if [ -f "$APPS_CONF" ]; then
+  while IFS='|' read -r _app _services _domain _rest; do
+    case "$_app" in
+      ''|'#'*) continue ;;
+    esac
+    if [ "$_domain" = "$DOMAIN" ]; then
+      if [ -f "nginx/conf.d/${_app}.conf" ]; then
+        APP_CONF="${_app}.conf"
+      fi
+      break
+    fi
+  done < "$APPS_CONF"
+fi
+if [ -z "$APP_CONF" ]; then
+  echo "域名 ${DOMAIN} 未在 apps.conf 注册（或对应的 nginx/conf.d/<app>.conf 不存在）" >&2
+  echo "请先在 apps.conf 追加一行，并在 nginx/conf.d/<app>.conf 写入 server_name ${DOMAIN};" >&2
+  echo "详见 docs/新增应用操作手册.md" >&2
+  exit 1
+fi
 
 EMAIL="${ACME_EMAIL:-}"
 if [ -z "$EMAIL" ] && [ -f .env ]; then
