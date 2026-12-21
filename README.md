@@ -22,6 +22,28 @@
 | 服务器资源 / 端口 / 安全基线 / 目录规划 | [docs/服务器规划.md](docs/服务器规划.md) |
 | 本文档（原理、变更规则、数据库、回滚） | README（当前页） |
 
+## 公开仓库与敏感信息红线
+
+本仓库是 **Public**（任何人可见、可搜索、可克隆），敏感信息只允许存在两个地方：
+**服务器 `/opt/yunhan-deploy/.env`**（`deploy` 用户，权限 `600`）与 **GitHub Actions Secrets**。
+
+| 禁止入库 | 说明 |
+|---|---|
+| 真实 `.env`、`*.pem` / `*.key` / `*.p12` / `id_rsa*` 等密钥文件 | `.gitignore` 已忽略；`rsync` 也排除 `.env` |
+| 真实口令、私钥、PAT、SMTP/SMS 账密、云厂商 AK/SK | 只写进 `.env` 或 Actions Secrets；`.env.example` 里对应变量**必须留空** |
+| 服务器公网 IP、真实客户数据、数据库转储 | 文档里用 `<服务器IP>`、`admin@example.com` 等占位符 |
+| 能定位到个人的内部信息 | 提交记录里的作者姓名与邮箱也是公开的 |
+
+已配置的三道防线：
+
+1. **GitHub Secret scanning + Push protection**：已在仓库 Settings → Code security 中启用，推送含已知格式密钥的提交会被 GitHub 直接拒绝。
+2. **CI 门禁**：`.github/workflows/secret-scan.yml` 在 push / PR 时运行 `scripts/secret-scan.sh --history`，扫描工作区与全部提交历史。
+3. **本地自检**：提交前执行 `bash scripts/secret-scan.sh --history`，通过再 push。
+
+> **默认账号也是公开信息**：`initdb/postgres/sql/` 里的种子账号（`admin`、`work_admin`、`demo`）与默认口令
+> 随源码公开。首次部署后必须**立即修改全部初始账号口令**，并处理 `demo` 演示账号（改密或禁用）。
+> 详见 [docs/首次上线操作手册.md](docs/首次上线操作手册.md) 的「验证并改密码」一步。
+
 ## 当前纳管
 
 | 应用 | 源码（Gitee） | 域名 | 宿主机端口 | 容器 | 数据库 |
@@ -403,6 +425,7 @@ docker run --rm -v yunhan-admin-upload:/data -v /var/backups/yunhan:/backup alpi
 
 ```bash
 bash -n scripts/*.sh initdb/postgres/*.sh
+bash scripts/secret-scan.sh --history   # 敏感信息门禁（提交前必跑）
 IMAGE_REGISTRY=ghcr.io/wydsky IMAGE_TAG=abc123 \
 POSTGRES_PASSWORD=x REDIS_PASSWORD=x ADMIN_JWT_SECRET=x SPAR_JWT_SECRET=x \
   docker compose --env-file .env.example config >/dev/null
