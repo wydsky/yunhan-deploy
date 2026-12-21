@@ -1,0 +1,8 @@
+# 统一使用 LF：脚本、nginx 配置、workflow 在 Linux 服务器上直接执行/解析
+* text=auto eol=lf
+*.sh text eol=lf
+*.conf text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.sql text eol=lf

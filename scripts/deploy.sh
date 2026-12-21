@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
 #  部署 / 更新某个应用
-#  用法：sudo ./scripts/deploy.sh <app> [image-tag]
-#  例：  sudo ./scripts/deploy.sh yunhan-web   7dad1f8a1b2c
-#        sudo ./scripts/deploy.sh yunhan-admin ebac389ac2af
-#        sudo ./scripts/deploy.sh yunhan-spar  b01c7fbe01ee
+#  用法：./scripts/deploy.sh <app> [image-tag]        ← 以 deploy 用户运行，禁止 root
+#  例：  ssh deploy@<服务器> 'cd /opt/yunhan-deploy && bash scripts/deploy.sh yunhan-web 7dad1f8a1b2c'
+#        （日常由 GitHub Actions 调用，不需要人登录服务器执行）
 #  不传 tag 时使用 .env 中的 IMAGE_TAG
 #
 #  支持的应用：
@@ -12,7 +11,14 @@
 #    yunhan-admin  -> admin.yunhanxx.com  容器 admin-api + admin-web（共享 postgres/redis）
 #    yunhan-spar   -> spar.yunhanxx.com   容器 spar-api  + spar-web （共享 postgres/redis）
 #
-#  流程：flock 串行 → docker compose pull → up -d → 健康检查 → 安装 nginx 配置 → 记录版本
+#  权限模型（见 scripts/bootstrap.sh）：
+#    - deploy 在 docker 组：可执行 docker compose pull / up / logs / login
+#    - deploy 无通用 sudo；sudoers 白名单只放行：
+#        /usr/sbin/nginx -t  /  /usr/bin/systemctl reload nginx
+#    - nginx 站点配置通过 /etc/nginx/conf.d 符号链接指向本仓库 nginx/，
+#      由 scripts/setup-ssl.sh 首次建立；本脚本只做校验 + reload
+#
+#  流程：flock 串行 → docker compose pull → up -d → 健康检查 → nginx 重载 → 记录版本
 #  健康检查失败时自动回滚到上一个版本
 # ==============================================================================
 set -euo pipefail
@@ -22,20 +28,25 @@ TAG="${2:-}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-if [ "$(id -u)" -ne 0 ]; then
-  echo "请用 sudo 运行：sudo $0 ${APP:-<app>} ${TAG:-}" >&2
+if [ "$(id -u)" -eq 0 ]; then
+  echo "禁止用 root 运行；请以部署用户（deploy）运行：$0 ${APP:-<app>} ${TAG:-}" >&2
+  exit 1
+fi
+if ! docker info >/dev/null 2>&1; then
+  echo "当前用户（$(id -un)）无权访问 Docker：需加入 docker 组（bootstrap.sh 已处理），重新登录后生效" >&2
   exit 1
 fi
 
+mkdir -p state
 # 多个 workflow 同时触发时串行执行，避免并发改 compose / nginx / state
-exec 9>/var/lock/yunhan-deploy.lock
+exec 9> "state/.deploy.lock"
 if ! flock -w 600 9; then
   echo "另一个部署任务已持有锁超过 600s，退出" >&2
   exit 1
 fi
 
 if [ ! -f .env ]; then
-  echo "缺少 $ROOT_DIR/.env（先 cp .env.example .env 并填写）" >&2
+  echo "缺少 $ROOT_DIR/.env（以 deploy 身份 cp .env.example .env 并填写）" >&2
   exit 1
 fi
 
@@ -82,8 +93,6 @@ if [ "$TAG" = "latest" ]; then
   exit 1
 fi
 
-mkdir -p state
-
 PREV=""
 if [ -f "state/${APP}.current" ]; then
   PREV="$(cat "state/${APP}.current")"
@@ -125,19 +134,22 @@ if [ "$healthy" -ne 1 ]; then
   exit 1
 fi
 
-echo "==> [4/5] 安装 nginx 站点配置（${DOMAIN}）"
+echo "==> [4/5] 校验并重载宿主机 nginx（${DOMAIN}）"
 if [ -f "nginx/conf.d/${APP}.conf" ]; then
-  if [ -f "/etc/letsencrypt/live/${DOMAIN}/fullchain.pem" ]; then
-    install -m 644 nginx/conf.d/00-default.conf /etc/nginx/conf.d/00-default.conf
-    mkdir -p /etc/nginx/snippets
-    install -m 644 nginx/snippets/ssl-params.conf /etc/nginx/snippets/yunhan-ssl.conf
-    install -m 644 "nginx/conf.d/${APP}.conf" "/etc/nginx/conf.d/${APP}.conf"
-    nginx -t
-    systemctl reload nginx
-    echo "    nginx 配置已更新并重载"
+  if [ ! -f "/etc/letsencrypt/live/${DOMAIN}/fullchain.pem" ]; then
+    echo "    !! 证书 /etc/letsencrypt/live/${DOMAIN} 不存在，跳过 nginx 重载"
+    echo "       首次上线请先在服务器由 root 执行一次：sudo ./scripts/setup-ssl.sh ${DOMAIN}"
+  elif [ ! -L "/etc/nginx/conf.d/${APP}.conf" ]; then
+    echo "    !! /etc/nginx/conf.d/${APP}.conf 尚未指向本仓库配置（未建立符号链接），跳过 nginx 重载"
+    echo "       首次上线请先在服务器由 root 执行一次：sudo ./scripts/setup-ssl.sh ${DOMAIN}"
   else
-    echo "    !! 证书 /etc/letsencrypt/live/${DOMAIN} 不存在，跳过 nginx 站点配置"
-    echo "       请先执行：sudo ./scripts/setup-ssl.sh ${DOMAIN}"
+    if ! nginx_out="$(sudo -n /usr/sbin/nginx -t 2>&1)"; then
+      echo "$nginx_out" >&2
+      echo "!! nginx -t 失败（若提示 sudo 需要密码，确认 /etc/sudoers.d/yunhan-deploy 已由 bootstrap.sh 写入）" >&2
+      exit 1
+    fi
+    sudo -n /usr/bin/systemctl reload nginx
+    echo "    nginx 配置已校验并重载（符号链接 -> ${ROOT_DIR}/nginx/conf.d/${APP}.conf）"
   fi
 fi
 

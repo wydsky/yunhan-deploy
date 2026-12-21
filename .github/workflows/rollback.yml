@@ -1,0 +1,65 @@
+name: Rollback
+
+# 通过 GitHub Actions 回滚到上一个成功版本（或指定镜像 tag）。
+# 不在服务器上手工切换版本：与 Deploy 一样以 deploy 用户 SSH 执行 scripts/rollback.sh。
+#
+# concurrency 组与三个 Deploy workflow 相同（deploy-<app>），保证同一应用回滚与部署互斥。
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: '要回滚的应用'
+        required: true
+        type: choice
+        options:
+          - yunhan-web
+          - yunhan-admin
+          - yunhan-spar
+      tag:
+        description: '目标镜像 tag（12 位 commit SHA；留空 = 回滚到上一版本 state/<app>.previous）'
+        required: false
+        default: ''
+
+concurrency:
+  group: deploy-${{ inputs.app }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  rollback:
+    name: 回滚 ${{ inputs.app }}
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: 配置 SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          set -euo pipefail
+          [ -n "${SSH_PRIVATE_KEY}" ] || { echo "缺少 secret: DEPLOY_SSH_KEY" >&2; exit 1; }
+          [ -n "${SSH_HOST}" ] || { echo "缺少 secret: DEPLOY_HOST" >&2; exit 1; }
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "${SSH_PRIVATE_KEY}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "${SSH_PORT:-22}" -H "${SSH_HOST}" >> ~/.ssh/known_hosts
+
+      - name: 执行回滚脚本
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+          APP: ${{ inputs.app }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "${TAG}" ]; then
+            ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+              "cd /opt/yunhan-deploy && bash scripts/rollback.sh ${APP} ${TAG}"
+          else
+            ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+              "cd /opt/yunhan-deploy && bash scripts/rollback.sh ${APP}"
+          fi

@@ -1,5 +1,6 @@
 name: Deploy yunhan-web
 
+# 执行身份：以 deploy 用户 SSH 登录服务器（非 root），部署脚本不使用 sudo（仅 nginx -t / reload 走 sudoers 白名单）
 # 触发方式：
 #   1) 推送到本仓库 main 且改动了 yunhan-web 相关部署文件 → 自动构建并部署
 #      （源码固定取 gitee yunhan-web 的 main 分支）
@@ -103,7 +104,7 @@ jobs:
         env:
           SSH_HOST: ${{ secrets.DEPLOY_HOST }}
           SSH_PORT: ${{ secrets.DEPLOY_PORT }}
-          SSH_USER: ${{ secrets.DEPLOY_USER || 'root' }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
         run: |
           set -euo pipefail
           rsync -az --delete \
@@ -115,9 +116,9 @@ jobs:
         env:
           SSH_HOST: ${{ secrets.DEPLOY_HOST }}
           SSH_PORT: ${{ secrets.DEPLOY_PORT }}
-          SSH_USER: ${{ secrets.DEPLOY_USER || 'root' }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
           TAG: ${{ needs.build.outputs.tag }}
         run: |
           set -euo pipefail
           ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
-            "cd /opt/yunhan-deploy && sudo bash scripts/deploy.sh yunhan-web ${TAG}"
+            "cd /opt/yunhan-deploy && bash scripts/deploy.sh yunhan-web ${TAG}"
