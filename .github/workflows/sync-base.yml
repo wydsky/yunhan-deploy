@@ -43,6 +43,11 @@ jobs:
           DEST: ccr.ccs.tencentyun.com/yunhan
         run: |
           set -euo pipefail
+          # docker push 在失败/重试时会把每层状态刷成 "Unavailable" 刷屏；支持时用 --quiet 只看结果与真实错误
+          PUSH_FLAGS=()
+          if docker push --help 2>&1 | grep -q -- '--quiet'; then
+            PUSH_FLAGS=(--quiet)
+          fi
           for spec in ${IMAGES}; do
             name="${spec%:*}"
             tag="${spec##*:}"
@@ -61,8 +66,10 @@ jobs:
               sleep 5
             done
             docker tag "${src}" "${dst}"
-            if ! docker push "${dst}"; then
-              echo "!! 推送 ${dst} 失败：确认 TCR「yunhan」命名空间下已创建仓库 ${name} 后再重跑本 workflow" >&2
+            if ! docker push "${PUSH_FLAGS[@]}" "${dst}"; then
+              echo "!! 推送 ${dst} 失败（各层 Unavailable = 上传被仓库拒绝）：" >&2
+              echo "   1) 确认 TCR 控制台「yunhan」命名空间下已创建仓库 ${name}（个人版不会自动建库）" >&2
+              echo "   2) 确认 Secrets TCR_USERNAME / TCR_PASSWORD 与该命名空间权限一致" >&2
               exit 1
             fi
           done
