@@ -14,7 +14,7 @@ CREATE TABLE sys_tenant (
   expire_time timestamp,
   status char(1) default '0',
   plan_code varchar(32) default 'free',
-  deploy_mode smallint default 0,
+  deploy_mode integer default 0,
   trial_ends_at timestamp,
   max_projects int default 0,
   max_users int default 0,
