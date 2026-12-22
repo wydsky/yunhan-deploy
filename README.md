@@ -126,7 +126,10 @@
 │   ├── setup-ssl.sh               # 首次签 Let's Encrypt 证书 + 建立 nginx 符号链接（root）
 │   ├── harden-ssh.sh              # 上线稳定后禁用 root SSH 登录与密码登录（root，一次性）
 │   ├── deploy.sh                  # 部署（deploy 用户）：拉镜像 → 起容器 → 健康检查 → nginx 重载 → 记录版本
-│   └── rollback.sh                # 回滚到上一版本（由 Rollback workflow 调用）
+│   ├── rollback.sh                # 回滚到上一版本（由 Rollback workflow 调用）
+│   ├── secret-scan.sh             # 敏感信息门禁（工作区 / --history 全历史）
+│   └── ci/
+│       └── clone-gitee.sh         # Actions 构建阶段从 Gitee 拉源码（GITEE_USER/GITEE_TOKEN 认证）
 └── docs/
     ├── 首次上线操作手册.md        # 面向小白：逐步照做（用户/目录/命令/预期输出/排错）
     ├── 新增应用操作手册.md        # 接入新项目 / 新域名 / 新证书的完整步骤（含脚本化复制命令）
@@ -136,7 +139,7 @@
 ## 部署原理
 
 1. 触发 workflow（push 本仓库 `main`，或手动 `workflow_dispatch` 指定源码 ref）
-2. Actions 从 Gitee clone 对应源码，用源仓库自带的 Dockerfile 构建镜像
+2. Actions 用 `scripts/ci/clone-gitee.sh` 从 Gitee 拉取对应源码（私有仓库经 Secrets `GITEE_USER` / `GITEE_TOKEN` 认证；凭据走 `http.extraHeader`，不进 URL、不落 `.git/config`），再用源仓库自带的 Dockerfile 构建镜像
 3. 镜像推到 GHCR，**tag = 源码 commit SHA（12 位）**，不使用 `latest`
 4. Actions 以 **`deploy` 用户** SSH：rsync 本仓库到 `/opt/yunhan-deploy`，再执行 `bash scripts/deploy.sh <app> <tag>`
 5. 服务器：`docker compose pull` → `up -d` → 健康检查 → 校验并 reload 宿主机 nginx → 记录版本
@@ -267,6 +270,8 @@ sudo ./scripts/setup-ssl.sh spar.yunhanxx.com
 |---|---|---|
 | `DEPLOY_HOST` | ✅ | 服务器公网 IP |
 | `DEPLOY_SSH_KEY` | ✅ | 部署私钥全文（步骤 1 生成的 `~/.ssh/yunhan_deploy` 内容，含头尾行） |
+| `GITEE_USER` | ✅ | Gitee **登录用户名**（不是昵称；对 `yunhaninfo/*` 源码仓库有读取权限的账号） |
+| `GITEE_TOKEN` | ✅ | Gitee 私人令牌（Gitee → 设置 → 安全设置 → 私人令牌，勾选 `projects`）；用于 Actions 拉取源码 |
 | `DEPLOY_PORT` | 否 | SSH 端口，默认 22 |
 | `DEPLOY_USER` | 否 | 默认 `deploy`；**不要设成 root** |
 
@@ -424,7 +429,7 @@ docker run --rm -v yunhan-admin-upload:/data -v /var/backups/yunhan:/backup alpi
 ## 本地自检
 
 ```bash
-bash -n scripts/*.sh initdb/postgres/*.sh
+bash -n scripts/*.sh scripts/ci/*.sh initdb/postgres/*.sh
 bash scripts/secret-scan.sh --history   # 敏感信息门禁（提交前必跑）
 IMAGE_REGISTRY=ghcr.io/wydsky IMAGE_TAG=abc123 \
 POSTGRES_PASSWORD=x REDIS_PASSWORD=x ADMIN_JWT_SECRET=x SPAR_JWT_SECRET=x \

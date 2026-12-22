@@ -49,13 +49,11 @@ jobs:
         env:
           SOURCE_REF: ${{ inputs.ref || 'main' }}
           REPO_OWNER: ${{ github.repository_owner }}
+          GITEE_USER: ${{ secrets.GITEE_USER }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
           set -euo pipefail
-          if ! git clone --depth 1 --branch "${SOURCE_REF}" https://gitee.com/yunhaninfo/yunhan-spar.git src 2>/dev/null; then
-            rm -rf src
-            git clone https://gitee.com/yunhaninfo/yunhan-spar.git src
-            git -C src checkout "${SOURCE_REF}"
-          fi
+          bash scripts/ci/clone-gitee.sh yunhan-spar "${SOURCE_REF}" src
           TAG="$(git -C src rev-parse --short=12 HEAD)"
           rm -rf src/.git
           OWNER="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"

@@ -44,12 +44,11 @@ jobs:
         env:
           SOURCE_REF: ${{ inputs.ref || 'main' }}
           REPO_OWNER: ${{ github.repository_owner }}
+          GITEE_USER: ${{ secrets.GITEE_USER }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
           set -euo pipefail
-          if ! git clone --depth 1 --branch "${SOURCE_REF}" https://gitee.com/yunhaninfo/yunhan-web.git site 2>/dev/null; then
-            git clone https://gitee.com/yunhaninfo/yunhan-web.git site
-            git -C site checkout "${SOURCE_REF}"
-          fi
+          bash scripts/ci/clone-gitee.sh yunhan-web "${SOURCE_REF}" site
           TAG="$(git -C site rev-parse --short=12 HEAD)"
           rm -rf site/.git
           mkdir -p site/deploy
