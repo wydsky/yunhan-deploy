@@ -100,7 +100,8 @@ rollback_to_prev() {
   echo "==> 部署失败（原因：${reason}），开始自动回滚容器..." >&2
 
   echo "    [1/3] 最近容器日志：" >&2
-  docker compose logs --tail 40 "${SERVICES[@]}" >&2 || true
+  # 注意：compose 文件所有服务都引用 ${IMAGE_TAG:?}，任何 docker compose 子命令都必须带 IMAGE_TAG
+  IMAGE_TAG="$TAG" docker compose logs --tail 40 "${SERVICES[@]}" >&2 || true
 
   echo "    [2/3] 回滚容器" >&2
   if [ -z "$PREV" ]; then

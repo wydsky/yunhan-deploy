@@ -69,7 +69,10 @@ services:
   # 内存限制：4G 机器上给 PG 约 250~400MB，避免和两个 Rust 后端抢内存。
   # ===========================================================================
   postgres:
-    image: postgres:17-alpine
+    # 基础镜像同样从 TCR 拉取（不用 docker.io：国内服务器直连 Docker Hub 会超时）
+    # 首次上线 / 升级基础镜像版本前，先手动跑 GitHub Actions 的 Sync Base Images workflow
+    # （把 docker.io/library/<name>:<tag> 同步到 ${IMAGE_REGISTRY}/<name>:<tag>）
+    image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/postgres:17-alpine
     container_name: yunhan-postgres
     restart: unless-stopped
     command:
@@ -109,7 +112,7 @@ services:
   #   驱逐令牌黑名单/验证码数据
   # ===========================================================================
   redis:
-    image: redis:7-alpine
+    image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/redis:7-alpine
     container_name: yunhan-redis
     restart: unless-stopped
     environment:
@@ -146,7 +149,7 @@ services:
   # 是 uid 101。named volume 首次挂载时若被 web 抢先生成 101:101，backend 会
   # Permission denied。这里统一 chown 给 10001 并确保目录可读（755/644）。
   admin-upload-init:
-    image: alpine:3.20
+    image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/alpine:3.20
     container_name: yunhan-admin-upload-init
     user: "0:0"
     restart: "no"
@@ -234,7 +237,7 @@ services:
   #   spar-api -> postgres/yunhan_spar + redis/1
   # ===========================================================================
   spar-upload-init:
-    image: alpine:3.20
+    image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/alpine:3.20
     container_name: yunhan-spar-upload-init
     user: "0:0"
     restart: "no"

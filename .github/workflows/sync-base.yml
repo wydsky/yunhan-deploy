@@ -1,0 +1,69 @@
+name: Sync Base Images
+
+# 把 docker-compose.yml 依赖的官方基础镜像同步到腾讯云 TCR：
+#   docker.io/library/<name>:<tag>  ->  ccr.ccs.tencentyun.com/yunhan/<name>:<tag>
+# 原因：生产服务器（国内）访问 docker.io 超时，服务器只从 TCR 拉镜像（compose 已统一换成 ${IMAGE_REGISTRY}）。
+# 触发：仅手动（首次上线前 / 升级基础镜像版本时跑一次）；应用部署 workflow 不会自动触发。
+# 前提：GitHub Secrets 已配置 TCR_USERNAME / TCR_PASSWORD；
+#       TCR「yunhan」命名空间下如无对应仓库（postgres / redis / alpine），先在控制台创建再重跑。
+on:
+  workflow_dispatch:
+    inputs:
+      images:
+        description: '要同步的官方镜像（空格分隔，name:tag；留空用默认）'
+        required: false
+        default: 'postgres:17-alpine redis:7-alpine alpine:3.20'
+
+concurrency:
+  group: sync-base-images
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    name: 同步基础镜像到 TCR
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: 登录腾讯云 TCR（ccr.ccs.tencentyun.com）
+        env:
+          TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
+          TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [ -n "${TCR_USERNAME}" ] || { echo "缺少 secret: TCR_USERNAME（TCR 控制台「访问凭证」的用户名）" >&2; exit 1; }
+          [ -n "${TCR_PASSWORD}" ] || { echo "缺少 secret: TCR_PASSWORD（TCR 控制台「访问凭证」的密码）" >&2; exit 1; }
+          printf '%s' "${TCR_PASSWORD}" | docker login ccr.ccs.tencentyun.com -u "${TCR_USERNAME}" --password-stdin
+
+      - name: 拉取官方镜像 → 改标签 → 推送到 TCR
+        env:
+          IMAGES: ${{ inputs.images || 'postgres:17-alpine redis:7-alpine alpine:3.20' }}
+          DEST: ccr.ccs.tencentyun.com/yunhan
+        run: |
+          set -euo pipefail
+          for spec in ${IMAGES}; do
+            name="${spec%:*}"
+            tag="${spec##*:}"
+            if [ -z "$name" ] || [ -z "$tag" ] || [ "$name" = "$tag" ]; then
+              echo "!! 非法镜像规格（需 name:tag）：${spec}" >&2; exit 1
+            fi
+            src="docker.io/library/${name}:${tag}"
+            dst="${DEST}/${name}:${tag}"
+            echo "==> 同步 ${src} -> ${dst}"
+            for attempt in 1 2 3; do
+              if docker pull --platform linux/amd64 "${src}"; then break; fi
+              if [ "$attempt" -eq 3 ]; then
+                echo "!! 拉取 ${src} 失败（已重试 3 次）" >&2; exit 1
+              fi
+              echo "  第 ${attempt} 次拉取失败，5s 后重试..."
+              sleep 5
+            done
+            docker tag "${src}" "${dst}"
+            if ! docker push "${dst}"; then
+              echo "!! 推送 ${dst} 失败：确认 TCR「yunhan」命名空间下已创建仓库 ${name} 后再重跑本 workflow" >&2
+              exit 1
+            fi
+          done
+          echo "==> 基础镜像同步完成"

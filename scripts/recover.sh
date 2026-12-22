@@ -70,7 +70,7 @@ if [ -n "$CURRENT" ]; then
   fi
   if ! wait_healthy "兜底恢复 ${CURRENT}"; then
     echo "!! 兜底恢复失败：${CURRENT} 容器健康检查未通过，请人工介入" >&2
-    docker compose logs --tail 40 "${SERVICES[@]}" >&2 || true
+    IMAGE_TAG="${CURRENT:-${IMAGE_TAG:-unknown}}" docker compose logs --tail 40 "${SERVICES[@]}" >&2 || true
     echo "$(now_ts) ${APP} recover=failed reason=unhealthy current=${CURRENT}" >> "$HISTORY"
     exit 1
   fi

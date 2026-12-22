@@ -104,6 +104,7 @@
 │   ├── deploy-admin.yml           # yunhan-admin：构建 api + web 两个镜像并部署
 │   ├── deploy-spar.yml            # yunhan-spar：构建 api + web 两个镜像并部署
 │   ├── backup.yml                 # 定时（每天北京时间 03:30）/ 手动触发服务器全局备份（scripts/backup.sh）
+│   ├── sync-base.yml              # 手动：把官方基础镜像（postgres / redis / alpine）同步到 TCR（服务器只从 TCR 拉镜像）
 │   └── rollback.yml               # 手动 dispatch：回滚某个应用到上一版本或指定 tag
 ├── docker-compose.yml             # 生产编排（全部只绑 127.0.0.1）
 ├── apps.conf                      # 应用注册表：app|services|域名|端口变量|默认端口|健康检查路径
@@ -323,10 +324,12 @@ ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP> \
   'id; docker ps >/dev/null && echo docker-ok; sudo -n /usr/sbin/nginx -t'
 ```
 
-然后到 Actions 页面依次运行（**建议先 admin，再 spar，最后 web**；admin/spar 任何一个先跑都会把共享 postgres/redis 拉起来并完成首次建库）：
+然后到 Actions 页面依次运行（**先 `Sync Base Images`，再 `Deploy Global Config`，然后 admin → spar → web**；admin/spar 任何一个先跑都会把共享 postgres/redis 拉起来并完成首次建库）：
 
 | Workflow | 说明 |
 |---|---|
+| `Sync Base Images` | 把官方 `postgres:17-alpine`、`redis:7-alpine`、`alpine:3.20` 同步到 TCR（服务器访问 docker.io 会超时，必须从 TCR 拉基础镜像；只需首次上线前 / 升级基础镜像版本时跑一次） |
+| `Deploy Global Config` | 同步全局文件（nginx / scripts / compose / apps.conf / initdb）并校验 |
 | `Deploy yunhan-admin` | 构建 `yunhan-admin-api` + `yunhan-admin-web`，启动 `admin-api` / `admin-web` + 共享 `postgres` / `redis` |
 | `Deploy yunhan-spar` | 构建 `yunhan-spar-api` + `yunhan-spar-web`，启动 `spar-api` / `spar-web` |
 | `Deploy yunhan-web` | 静态站 |
@@ -375,6 +378,8 @@ ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP> 'id; docker ps >/dev/null && ec
 ### 镜像仓库（腾讯云 TCR）
 
 - 构建 job 推送到 `ccr.ccs.tencentyun.com/yunhan/` 下 5 个仓库：`yunhan-web`、`yunhan-admin-api`、`yunhan-admin-web`、`yunhan-spar-api`、`yunhan-spar-web`；
+- 基础镜像（`postgres`、`redis`、`alpine`）也在 `ccr.ccs.tencentyun.com/yunhan/` 下（由 `Sync Base Images` workflow 从 docker.io 同步，仓库名分别 `postgres`、`redis`、`alpine`）；compose 里所有 image 都带 `${IMAGE_REGISTRY}` 前缀，服务器不直连 docker.io；
+- 若 `docker compose up` 报 `failed to resolve reference "docker.io/library/..."` / `i/o timeout`：说明 compose 里还有没走 `${IMAGE_REGISTRY}` 的官方镜像，或基础镜像尚未同步到 TCR（跑 `Sync Base Images`）；
 - 登录 TCR 推送用 GitHub Secrets `TCR_USERNAME` / `TCR_PASSWORD`；服务器拉取用 `.env` 的 `REGISTRY_USER` / `REGISTRY_TOKEN`（同一套 TCR 访问凭证）；
 - 若 `部署到服务器` 报 `unauthorized` / `denied` / `pull access denied`：核对这些凭据是否与 TCR 控制台「访问凭证」一致，以及 workflow 是否构建并推送成功（镜像 tag 是否存在）；
 - 若拉取超时（`PULL_TIMEOUT` × `PULL_RETRIES` 后退出）：在服务器以 `deploy` 测 `curl -I --max-time 10 https://ccr.ccs.tencentyun.com/v2/`（正常返回 `401` 且很快）。
