@@ -1,23 +1,14 @@
 name: Deploy yunhan-spar
 
 # 执行身份：以 deploy 用户 SSH 登录服务器（非 root），部署脚本不使用 sudo（仅 nginx -t / reload 走 sudoers 白名单）
-# 触发方式：
-#   1) 推送到本仓库 main 且改动了 yunhan-spar 相关部署文件 → 自动构建并部署
-#      （源码固定取 gitee yunhan-spar 的 main 分支）
-#   2) 手动 workflow_dispatch → 可指定 yunhan-spar 的 ref（main / test / dev / commit）
+# 触发方式：仅手动触发（GitHub → Actions → 本 workflow → Run workflow）
+#   手动 workflow_dispatch → 可指定 yunhan-spar 的 ref（main / test / dev / commit）
+#   推送到本仓库 main 不会自动构建/部署，避免改文档等无关提交误发版
 #
 # 镜像：ghcr.io/<owner>/yunhan-spar-api:<commit SHA 12位>
 #       ghcr.io/<owner>/yunhan-spar-web:<commit SHA 12位>
 # 构建用源仓库自带的 deploy/Dockerfile.backend / deploy/Dockerfile.frontend。
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'nginx/conf.d/yunhan-spar.conf'
-      - 'initdb/postgres/sql/spar/**'
-      - 'nginx/snippets/**'
-      - 'docker-compose.yml'
-      - '.github/workflows/deploy-spar.yml'
   workflow_dispatch:
     inputs:
       ref:

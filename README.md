@@ -8,7 +8,7 @@
 > 1. **服务器部署只用 `deploy` 用户**，不用 root；root SSH 登录在上线稳定后禁用。
 > 2. **首次初始化**（创建用户、装 Docker、签证书、建符号链接）允许在服务器上由 root 操作，仅一次。
 > 3. **此后所有部署与变更**（容器、镜像、nginx、脚本、SQL、compose）一律通过 **GitHub Actions** 完成：
->    改本仓库 → push `main`（或 Actions 手动 dispatch），**禁止在服务器上手工改这些文件**。
+>    改本仓库 → push `main` → 到 GitHub Actions 手动触发对应部署 workflow，**禁止在服务器上手工改这些文件**。
 > 4. **服务器上唯一允许的手工改动是 `/opt/yunhan-deploy/.env`**（环境变量 / 密钥），
 >    以 `deploy` 身份编辑，权限 `600`；rsync 不会覆盖它。
 > 5. 回滚同样走 Actions（`Rollback` workflow），不在服务器上手工切版本。
@@ -138,7 +138,7 @@
 
 ## 部署原理
 
-1. 触发 workflow（push 本仓库 `main`，或手动 `workflow_dispatch` 指定源码 ref）
+1. 手动触发 workflow（Actions → 对应 deploy workflow → **Run workflow**，可指定源码 ref；push `main` 不会自动部署）
 2. Actions 用 `scripts/ci/clone-gitee.sh` 从 Gitee 拉取对应源码（私有仓库经 Secrets `GITEE_USER` / `GITEE_TOKEN` 认证；凭据走 `http.extraHeader`，不进 URL、不落 `.git/config`），再用源仓库自带的 Dockerfile 构建镜像
 3. 镜像推到 GHCR，**tag = 源码 commit SHA（12 位）**，不使用 `latest`
 4. Actions 以 **`deploy` 用户** SSH：rsync 本仓库到 `/opt/yunhan-deploy`，再执行 `bash scripts/deploy.sh <app> <tag>`
@@ -353,21 +353,21 @@ GHCR 包默认私有，服务器匿名拉取会失败。以下 5 个包都要处
 
 ```bash
 # 1) 在对应项目的 Gitee 仓库：dev → test → main 合并
-# 2) 部署：Actions → 对应 workflow → Run workflow → ref 选 main（或 push 本仓库 main）
+# 2) 部署：Actions → 对应 workflow → Run workflow → ref 选 main（手动触发，push 不会自动部署）
 ```
 
 | 触发 | 效果 |
 |---|---|
-| push 本仓库 `main` 且改动 `docker-compose.yml` / 对应站点配置 / 对应 SQL / 对应 workflow | 自动构建并部署对应应用 |
-| 只改 nginx 配置或 compose | 对应 workflow 会跑一遍（源码未变时镜像层命中缓存，很快） |
-| 想用 `dev` / `test` 的内容试部署 | 手动 dispatch，ref 填 `dev` / `test` |
+| push 本仓库 `main` | **不会自动部署**；push 后需到 Actions 手动 Run workflow |
+| 手动触发对应 deploy workflow（ref 填 `main`） | 自动构建并部署对应应用 |
+| 想用 `dev` / `test` 的内容试部署 | 手动 Run workflow，ref 填 `dev` / `test` |
 
 **允许 vs 禁止**（root 禁用后尤其重要）：
 
 | 操作 | 允许 | 说明 |
 |---|---|---|
 | 改 `.env`（密钥、端口、日志级别、SMTP/短信等环境变量） | ✅ 服务器手工 | 以 `deploy` 身份编辑；`chmod 600`；rsync 不覆盖；改完在 Actions 重新部署生效 |
-| 改 `docker-compose.yml` / `nginx/` / `scripts/` / `initdb/` / workflow | ❌ 服务器手工 | 一律改本仓库 → push `main` → Actions 自动同步 |
+| 改 `docker-compose.yml` / `nginx/` / `scripts/` / `initdb/` / workflow | ❌ 服务器手工 | 一律改本仓库 → push `main` → Actions 手动 Run workflow 同步 |
 | 手动 `docker compose up/down/pull`、改 `/etc/nginx/conf.d/*` 文件、改 systemd | ❌ | 会被下次 GHA 同步覆盖或造成漂移；nginx 文件是符号链接，不要删 |
 | 服务器上 `git pull` / 改仓库文件 | ❌ | rsync `--delete` 会以 Git `main` 为准覆盖 |
 | 查日志 / 看状态 / 备份 | ✅ | 以 `deploy` 身份 `docker compose logs`、`docker ps`、`docker exec` 等只读/备份操作 |

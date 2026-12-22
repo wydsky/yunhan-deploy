@@ -1,19 +1,10 @@
 name: Deploy yunhan-web
 
 # 执行身份：以 deploy 用户 SSH 登录服务器（非 root），部署脚本不使用 sudo（仅 nginx -t / reload 走 sudoers 白名单）
-# 触发方式：
-#   1) 推送到本仓库 main 且改动了 yunhan-web 相关部署文件 → 自动构建并部署
-#      （源码固定取 gitee yunhan-web 的 main 分支）
-#   2) 手动 workflow_dispatch → 可指定 yunhan-web 的 ref（main / test / dev / commit）
+# 触发方式：仅手动触发（GitHub → Actions → 本 workflow → Run workflow）
+#   手动 workflow_dispatch → 可指定 yunhan-web 的 ref（main / test / dev / commit）
+#   推送到本仓库 main 不会自动构建/部署，避免改文档等无关提交误发版
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'apps/yunhan-web/**'
-      - 'nginx/conf.d/yunhan-web.conf'
-      - 'nginx/snippets/**'
-      - 'docker-compose.yml'
-      - '.github/workflows/deploy.yml'
   workflow_dispatch:
     inputs:
       ref:
