@@ -154,7 +154,7 @@
 
 1. 手动触发 workflow（Actions → 对应 Deploy workflow → **Run workflow**，可指定源码 ref；push `main` 不会自动部署）
 2. Actions 用 `scripts/ci/clone-gitee.sh` 从 Gitee 拉取对应源码（私有仓库经 Secrets `GITEE_USER` / `GITEE_TOKEN` 认证；凭据走 `http.extraHeader`，不进 URL、不落 `.git/config`），再用源仓库自带的 Dockerfile 构建镜像
-3. 镜像推到 GHCR，**tag = 源码 commit SHA（12 位）**，不使用 `latest`
+3. 镜像推到腾讯云 TCR（`ccr.ccs.tencentyun.com/yunhan/<镜像名>:<tag>`，Secrets `TCR_USERNAME` / `TCR_PASSWORD` 登录），**tag = 源码 commit SHA（12 位）**，不使用 `latest`
 4. Actions 以 **`deploy` 用户** SSH 到服务器执行 `bash scripts/deploy.sh <app> <tag>`，再执行 `bash scripts/selfcheck.sh <app> <tag>` 复核
 5. 服务器 `deploy.sh`：`docker compose pull --quiet`（单次超时 `PULL_TIMEOUT=300s`，失败/超时自动重试 `PULL_RETRIES=2` 次，避免非 TTY 日志刷屏或无限卡住）→ `up -d` → 直连健康自检（`http://127.0.0.1:<端口><health_path>`，轮询 60s）→ `nginx -t` + reload → HTTPS 可访问自检（`https://<域名><health_path>`，`curl --resolve` 强制到 127.0.0.1，验证 TLS + 反代 + 后端全链路）→ 全部通过才记录版本
 6. 失败自动回滚容器：切回 `state/<app>.current` 记录的上一版本 → 再次健康 + HTTPS 自检（首次部署失败则停止本次容器）。workflow 还有兜底：`selfcheck.sh` 不通过 → `rollback.sh` 回上一版；部署步骤异常 → `recover.sh` 确保回到上一成功版本。（`deploy.sh` 内用 `flock` 串行，多个部署同时触发不会打架）
@@ -259,7 +259,9 @@ exit
 
 | 变量 | 说明 |
 |---|---|
-| `IMAGE_REGISTRY` | 默认已是 `ghcr.io/wydsky` |
+| `IMAGE_REGISTRY` | 默认已是 `ccr.ccs.tencentyun.com/yunhan`（腾讯云 TCR，命名空间 `yunhan`） |
+| `REGISTRY_USER` | TCR「访问凭证」的用户名（拉镜像 `docker login` 用，必填） |
+| `REGISTRY_TOKEN` | TCR「访问凭证」的密码（必填；别写进 git，只放服务器 `.env`） |
 | `POSTGRES_PASSWORD` | PostgreSQL 口令（`openssl rand -hex 24`） |
 | `REDIS_PASSWORD` | Redis 口令（`openssl rand -hex 24`） |
 | `ADMIN_JWT_SECRET` | yunhan-admin 的 JWT 密钥（`openssl rand -hex 32`） |
@@ -305,6 +307,8 @@ sudo ./scripts/setup-ssl.sh spar.yunhanxx.com
 | `DEPLOY_SSH_KEY` | ✅ | 部署私钥全文（步骤 1 生成的 `~/.ssh/yunhan_deploy` 内容，含头尾行） |
 | `GITEE_USER` | ✅ | Gitee **登录用户名**（不是昵称；对 `yunhaninfo/*` 源码仓库有读取权限的账号） |
 | `GITEE_TOKEN` | ✅ | Gitee 私人令牌（Gitee → 设置 → 安全设置 → 私人令牌，勾选 `projects`）；用于 Actions 拉取源码 |
+| `TCR_USERNAME` | ✅ | 腾讯云 TCR「访问凭证」用户名；构建后 `docker login ccr.ccs.tencentyun.com` 推镜像 |
+| `TCR_PASSWORD` | ✅ | 腾讯云 TCR「访问凭证」密码 |
 | `DEPLOY_PORT` | 否 | SSH 端口，默认 22 |
 | `DEPLOY_USER` | 否 | 默认 `deploy`；**不要设成 root** |
 
@@ -327,8 +331,8 @@ ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP> \
 | `Deploy yunhan-spar` | 构建 `yunhan-spar-api` + `yunhan-spar-web`，启动 `spar-api` / `spar-web` |
 | `Deploy yunhan-web` | 静态站 |
 
-> 首次运行构建出的 5 个 GHCR 包默认私有，部署阶段 `docker compose pull` 会失败：见下方「镜像可见性」，
-> 把 5 个包设为 Public（或在 `.env` 填 `REGISTRY_USER/REGISTRY_TOKEN`）后，重新运行失败的 workflow 即可。
+> 镜像仓库为腾讯云 TCR（命名空间 `yunhan`）。服务器拉取前由 `deploy.sh` 用 `.env` 的
+> `REGISTRY_USER` / `REGISTRY_TOKEN` 自动 `docker login ccr.ccs.tencentyun.com`——这两个值必须在首次部署前填进服务器 `.env`。
 
 成功后分别访问：
 
@@ -368,17 +372,12 @@ ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP> 'id; docker ps >/dev/null && ec
 
 之后 root 仅可通过腾讯云控制台 VNC 进入（应急用）。
 
-### 镜像可见性（重要）
+### 镜像仓库（腾讯云 TCR）
 
-GHCR 包默认私有，服务器匿名拉取会失败。以下 5 个包都要处理：
-
-`yunhan-web`、`yunhan-admin-api`、`yunhan-admin-web`、`yunhan-spar-api`、`yunhan-spar-web`
-
-二选一：
-
-- **推荐**：GitHub → 个人头像 → Packages → 对应包 → Package settings → Change visibility → **Public**
-- 或者：以 deploy 编辑服务器 `/opt/yunhan-deploy/.env`，填 `REGISTRY_USER=<github 用户名>` 与
-  `REGISTRY_TOKEN=<有 read:packages 的 PAT>`，重新触发部署（deploy.sh 会自动 `docker login`）
+- 构建 job 推送到 `ccr.ccs.tencentyun.com/yunhan/` 下 5 个仓库：`yunhan-web`、`yunhan-admin-api`、`yunhan-admin-web`、`yunhan-spar-api`、`yunhan-spar-web`；
+- 登录 TCR 推送用 GitHub Secrets `TCR_USERNAME` / `TCR_PASSWORD`；服务器拉取用 `.env` 的 `REGISTRY_USER` / `REGISTRY_TOKEN`（同一套 TCR 访问凭证）；
+- 若 `部署到服务器` 报 `unauthorized` / `denied` / `pull access denied`：核对这些凭据是否与 TCR 控制台「访问凭证」一致，以及 workflow 是否构建并推送成功（镜像 tag 是否存在）；
+- 若拉取超时（`PULL_TIMEOUT` × `PULL_RETRIES` 后退出）：在服务器以 `deploy` 测 `curl -I --max-time 10 https://ccr.ccs.tencentyun.com/v2/`（正常返回 `401` 且很快）。
 
 ---
 
@@ -483,7 +482,7 @@ GHCR 包默认私有，服务器匿名拉取会失败。以下 5 个包都要处
 ```bash
 bash -n scripts/*.sh scripts/ci/*.sh initdb/postgres/*.sh
 bash scripts/secret-scan.sh --history   # 敏感信息门禁（提交前必跑）
-IMAGE_REGISTRY=ghcr.io/wydsky IMAGE_TAG=abc123 \
+IMAGE_REGISTRY=ccr.ccs.tencentyun.com/yunhan IMAGE_TAG=abc123 \
 POSTGRES_PASSWORD=x REDIS_PASSWORD=x ADMIN_JWT_SECRET=x SPAR_JWT_SECRET=x \
   docker compose --env-file .env.example config >/dev/null
 python -c "import yaml,glob; [yaml.safe_load(open(f,encoding='utf-8')) for f in glob.glob('.github/workflows/*.yml')]"

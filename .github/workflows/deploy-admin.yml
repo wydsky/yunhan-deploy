@@ -7,9 +7,10 @@ name: Deploy yunhan-admin
 # 范围：本 workflow 只负责构建并推送该应用镜像 → 服务器侧 deploy.sh / selfcheck.sh（不再 rsync 仓库）；
 #       全局文件（nginx/ scripts/ docker-compose.yml apps.conf initdb 备份脚本）由 Deploy Global workflow 单独同步。
 #
-# 镜像：ghcr.io/<owner>/yunhan-admin-api:<commit SHA 12位>
-#       ghcr.io/<owner>/yunhan-admin-web:<commit SHA 12位>
+# 镜像：ccr.ccs.tencentyun.com/yunhan/yunhan-admin-api:<commit SHA 12位>
+#       ccr.ccs.tencentyun.com/yunhan/yunhan-admin-web:<commit SHA 12位>
 # 构建用源仓库自带的 deploy/Dockerfile.backend / deploy/Dockerfile.frontend。
+# 推送到腾讯云 TCR（个人版，命名空间 yunhan）；需 GitHub Secrets：TCR_USERNAME / TCR_PASSWORD。
 on:
   workflow_dispatch:
     inputs:
@@ -24,7 +25,6 @@ concurrency:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   build:
@@ -41,7 +41,6 @@ jobs:
         id: meta
         env:
           SOURCE_REF: ${{ inputs.ref || 'main' }}
-          REPO_OWNER: ${{ github.repository_owner }}
           GITEE_USER: ${{ secrets.GITEE_USER }}
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
@@ -49,17 +48,19 @@ jobs:
           bash scripts/ci/clone-gitee.sh yunhan-admin "${SOURCE_REF}" src
           TAG="$(git -C src rev-parse --short=12 HEAD)"
           rm -rf src/.git
-          OWNER="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "registry=ghcr.io/${OWNER}" >> "$GITHUB_OUTPUT"
-          echo "构建镜像：ghcr.io/${OWNER}/yunhan-admin-{api,web}:${TAG}"
+          echo "registry=ccr.ccs.tencentyun.com/yunhan" >> "$GITHUB_OUTPUT"
+          echo "构建镜像：ccr.ccs.tencentyun.com/yunhan/yunhan-admin-{api,web}:${TAG}"
 
-      - name: 登录 GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: 登录腾讯云 TCR（ccr.ccs.tencentyun.com）
+        env:
+          TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
+          TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [ -n "${TCR_USERNAME}" ] || { echo "缺少 secret: TCR_USERNAME（TCR 控制台「访问凭证」的用户名）" >&2; exit 1; }
+          [ -n "${TCR_PASSWORD}" ] || { echo "缺少 secret: TCR_PASSWORD（TCR 控制台「访问凭证」的密码）" >&2; exit 1; }
+          printf '%s' "${TCR_PASSWORD}" | docker login ccr.ccs.tencentyun.com -u "${TCR_USERNAME}" --password-stdin
 
       - name: 准备 Buildx（启用 GHA 构建缓存）
         uses: docker/setup-buildx-action@v3

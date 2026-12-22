@@ -6,6 +6,9 @@ name: Deploy yunhan-web
 #   推送到本仓库 main 不会自动构建/部署，避免改文档等无关提交误发版
 # 范围：本 workflow 只负责构建并推送该应用镜像 → 服务器侧 deploy.sh / selfcheck.sh（不再 rsync 仓库）；
 #       全局文件（nginx/ scripts/ docker-compose.yml apps.conf initdb 备份脚本）由 Deploy Global workflow 单独同步。
+#
+# 镜像：ccr.ccs.tencentyun.com/yunhan/yunhan-web:<commit SHA 12位>（腾讯云 TCR，命名空间 yunhan）
+# 需 GitHub Secrets：TCR_USERNAME / TCR_PASSWORD（TCR 控制台「访问凭证」）。
 on:
   workflow_dispatch:
     inputs:
@@ -20,7 +23,6 @@ concurrency:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   build:
@@ -36,7 +38,6 @@ jobs:
         id: meta
         env:
           SOURCE_REF: ${{ inputs.ref || 'main' }}
-          REPO_OWNER: ${{ github.repository_owner }}
           GITEE_USER: ${{ secrets.GITEE_USER }}
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
@@ -46,17 +47,19 @@ jobs:
           rm -rf site/.git
           mkdir -p site/deploy
           cp apps/yunhan-web/nginx.conf site/deploy/nginx.conf
-          OWNER="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "image=ghcr.io/${OWNER}/yunhan-web" >> "$GITHUB_OUTPUT"
-          echo "构建镜像：ghcr.io/${OWNER}/yunhan-web:${TAG}"
+          echo "image=ccr.ccs.tencentyun.com/yunhan/yunhan-web" >> "$GITHUB_OUTPUT"
+          echo "构建镜像：ccr.ccs.tencentyun.com/yunhan/yunhan-web:${TAG}"
 
-      - name: 登录 GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: 登录腾讯云 TCR（ccr.ccs.tencentyun.com）
+        env:
+          TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
+          TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [ -n "${TCR_USERNAME}" ] || { echo "缺少 secret: TCR_USERNAME（TCR 控制台「访问凭证」的用户名）" >&2; exit 1; }
+          [ -n "${TCR_PASSWORD}" ] || { echo "缺少 secret: TCR_PASSWORD（TCR 控制台「访问凭证」的密码）" >&2; exit 1; }
+          printf '%s' "${TCR_PASSWORD}" | docker login ccr.ccs.tencentyun.com -u "${TCR_USERNAME}" --password-stdin
 
       - name: 构建并推送镜像
         uses: docker/build-push-action@v6

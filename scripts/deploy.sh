@@ -140,7 +140,7 @@ rollback_to_prev() {
 echo "==> 部署 ${APP}  tag=${TAG}  registry=${IMAGE_REGISTRY}"
 echo "    服务：${SERVICES[*]}  域名：${DOMAIN}  端口：127.0.0.1:${PORT}  上一版本：${PREV:-（无）}"
 
-# 私有仓库凭据（可选；GHCR 包设为 Public 后无需）
+# 镜像仓库凭据（TCR：填 .env 的 REGISTRY_USER / REGISTRY_TOKEN，自动 docker login）
 if [ -n "${REGISTRY_USER:-}" ] && [ -n "${REGISTRY_TOKEN:-}" ]; then
   echo "==> [0/5] 登录镜像仓库 ${IMAGE_REGISTRY%%/*}"
   echo "$REGISTRY_TOKEN" | docker login "${IMAGE_REGISTRY%%/*}" -u "$REGISTRY_USER" --password-stdin
@@ -172,7 +172,7 @@ for attempt in $(seq 1 "$PULL_RETRIES"); do
   echo "!! 第 ${attempt}/${PULL_RETRIES} 次拉取镜像失败或超时（单次上限 ${PULL_TIMEOUT}s）" >&2
 done
 if [ "$pull_ok" -ne 1 ]; then
-  echo "!! 拉取镜像失败（现网未变更，无需回滚）：请检查镜像是否存在、GHCR 包是否 Public / REGISTRY 凭据，服务器到 ${IMAGE_REGISTRY%%/*} 的网络是否可用（必要时改 .env 的 IMAGE_REGISTRY 走国内仓库）" >&2
+  echo "!! 拉取镜像失败（现网未变更，无需回滚）：请检查镜像 tag 是否已推到仓库、.env 的 REGISTRY_USER/REGISTRY_TOKEN（TCR 用户名/密码）是否正确、服务器到 ${IMAGE_REGISTRY%%/*} 的网络是否可用" >&2
   echo "$(now_ts) ${APP} ${TAG} failed reason=pull (no change)" >> "$HISTORY"
   exit 1
 fi
