@@ -1,0 +1,90 @@
+name: Deploy Global Config
+
+# 全局文件（不属于任何单个应用）的统一更新入口：
+#   nginx/（全部站点配置 + 公共 snippets）、scripts/（部署/回滚/自检/恢复/备份等全部脚本）、
+#   docker-compose.yml、apps.conf、initdb/、.env.example
+# 与单个应用的 Deploy workflow 解耦：应用部署只构建镜像并调用服务器脚本，不再 rsync 仓库。
+# 触发方式：仅手动触发（GitHub → Actions → 本 workflow → Run workflow）
+# 服务器侧与 deploy.sh 共用锁 state/.deploy.lock，全局更新与应用部署自动串行，互不干扰。
+# 流程：备份服务器当前全局文件 → rsync 上述路径 → global-apply（compose 语法校验 + nginx -t/reload + 已部署应用自检）
+# 失败：自动调用 global-recover 恢复 state/global-prev 并 reload nginx
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-global
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-global:
+    name: 同步并应用全局配置
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: 检出部署仓库
+        uses: actions/checkout@v4
+
+      - name: 配置 SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          set -euo pipefail
+          [ -n "${SSH_PRIVATE_KEY}" ] || { echo "缺少 secret: DEPLOY_SSH_KEY" >&2; exit 1; }
+          [ -n "${SSH_HOST}" ] || { echo "缺少 secret: DEPLOY_HOST" >&2; exit 1; }
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "${SSH_PRIVATE_KEY}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "${SSH_PORT:-22}" -H "${SSH_HOST}" >> ~/.ssh/known_hosts
+
+      - name: 备份服务器当前全局文件（供失败恢复）
+        id: backup
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+        run: |
+          set -euo pipefail
+          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+            'cd /opt/yunhan-deploy && mkdir -p state && rm -rf state/global-prev && mkdir -p state/global-prev && for p in nginx scripts initdb docker-compose.yml apps.conf; do if [ -e "$p" ]; then cp -a "$p" state/global-prev/; fi; done && echo "已备份全局文件 -> state/global-prev"'
+
+      - name: 同步全局文件到服务器（nginx / scripts / initdb / compose / apps.conf / env 模板）
+        id: sync
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+        run: |
+          set -euo pipefail
+          RSYNC_SSH="ssh -p ${SSH_PORT:-22} -i ~/.ssh/deploy_key"
+          TARGET="${SSH_USER}@${SSH_HOST}:/opt/yunhan-deploy"
+          rsync -az --delete -e "$RSYNC_SSH" ./nginx/   "${TARGET}/nginx/"
+          rsync -az --delete -e "$RSYNC_SSH" ./scripts/ "${TARGET}/scripts/"
+          rsync -az --delete -e "$RSYNC_SSH" ./initdb/  "${TARGET}/initdb/"
+          rsync -az -e "$RSYNC_SSH" ./docker-compose.yml ./apps.conf ./.env.example "${TARGET}/"
+
+      - name: 校验并应用全局配置（compose 语法 / nginx -t+reload / 已部署应用自检）
+        id: apply
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+        run: |
+          set -euo pipefail
+          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+            "cd /opt/yunhan-deploy && bash scripts/global-apply.sh"
+
+      - name: 失败兜底恢复全局配置（恢复 state/global-prev 并 reload nginx）
+        if: failure() && steps.backup.outcome == 'success'
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+        run: |
+          set -euo pipefail
+          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+            'cd /opt/yunhan-deploy && if [ -f scripts/global-recover.sh ]; then bash scripts/global-recover.sh; else echo "（服务器无 global-recover.sh，内联恢复 state/global-prev）"; for p in nginx initdb docker-compose.yml apps.conf scripts; do if [ -e "state/global-prev/$p" ]; then rm -rf "$p" && cp -a "state/global-prev/$p" "$p"; fi; done; sudo -n /usr/sbin/nginx -t && sudo -n /usr/bin/systemctl reload nginx || true; fi'

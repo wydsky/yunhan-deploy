@@ -1,0 +1,48 @@
+name: Backup
+
+# 定时 / 手动执行服务器全局备份（调用服务器 /opt/yunhan-deploy/scripts/backup.sh）
+# 脚本由 Deploy Global workflow 同步更新，本 workflow 只负责触发，不携带任何仓库文件。
+# 定时：每天 UTC 19:30 = 北京时间 03:30（GitHub 高峰期可能延迟几分钟到几十分钟）
+# 手动：Actions → Backup → Run workflow
+# 注意：GitHub 公共仓库若 60 天无提交，schedule 会被自动停用；需手动 Run 或保持仓库有提交（也可按文档改为服务器 cron）
+on:
+  schedule:
+    - cron: '30 19 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: backup
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  backup:
+    name: 服务器数据备份
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: 配置 SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          set -euo pipefail
+          [ -n "${SSH_PRIVATE_KEY}" ] || { echo "缺少 secret: DEPLOY_SSH_KEY" >&2; exit 1; }
+          [ -n "${SSH_HOST}" ] || { echo "缺少 secret: DEPLOY_HOST" >&2; exit 1; }
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "${SSH_PRIVATE_KEY}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "${SSH_PORT:-22}" -H "${SSH_HOST}" >> ~/.ssh/known_hosts
+
+      - name: 执行备份脚本（PostgreSQL / Redis / 上传卷 / .env + 过期清理）
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+        run: |
+          set -euo pipefail
+          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+            "cd /opt/yunhan-deploy && bash scripts/backup.sh"

@@ -78,31 +78,6 @@ check_via_nginx() {
   return 1
 }
 
-# 恢复部署前的 nginx 配置备份（由 workflow 在 rsync 前写入 state/nginx-prev），并校验 + reload nginx
-restore_nginx_backup() {
-  local backup="${ROOT_DIR}/state/nginx-prev"
-  if [ ! -d "$backup" ]; then
-    echo "    （未找到 state/nginx-prev 备份，跳过 nginx 配置恢复）" >&2
-    return 1
-  fi
-  echo "==> 恢复部署前的 nginx 配置：state/nginx-prev -> nginx/"
-  if command -v rsync >/dev/null 2>&1; then
-    rsync -a --delete "${backup}/" "${ROOT_DIR}/nginx/"
-  else
-    rm -rf "${ROOT_DIR}/nginx" && cp -a "$backup" "${ROOT_DIR}/nginx"
-  fi
-  if ! sudo -n /usr/sbin/nginx -t >/dev/null 2>&1; then
-    echo "!! 恢复备份后 nginx -t 仍失败，请人工检查 /etc/nginx" >&2
-    return 1
-  fi
-  if ! sudo -n /usr/bin/systemctl reload nginx; then
-    echo "!! nginx reload 失败，请人工检查 nginx 服务状态" >&2
-    return 1
-  fi
-  echo "    nginx 配置已恢复到部署前版本并 reload"
-  return 0
-}
-
 # 时间戳（用于 state/<app>.history）
 now_ts() {
   date -Iseconds 2>/dev/null || date

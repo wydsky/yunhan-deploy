@@ -7,10 +7,12 @@
 >
 > 1. **服务器部署只用 `deploy` 用户**，不用 root；root SSH 登录在上线稳定后禁用。
 > 2. **首次初始化**（创建用户、装 Docker、签证书、建符号链接）允许在服务器上由 root 操作，仅一次。
-> 3. **此后所有部署与变更**（容器、镜像、nginx、脚本、SQL、compose）一律通过 **GitHub Actions** 完成：
->    改本仓库 → push `main` → 到 GitHub Actions 手动触发对应部署 workflow，**禁止在服务器上手工改这些文件**。
+> 3. **此后所有部署与变更**（容器、镜像、nginx、脚本、SQL、compose、备份脚本）一律通过 **GitHub Actions** 完成：
+>    改本仓库 → push `main` → 到 GitHub Actions 手动触发对应 workflow，**禁止在服务器上手工改这些文件**。
+>    - 应用版本发布 → 对应应用的 `Deploy <app>` workflow
+>    - 全局文件（`nginx/`、`scripts/`、`docker-compose.yml`、`apps.conf`、`initdb/`、备份脚本）→ 统一走 **`Deploy Global Config`** workflow（不随某个应用部署）
 > 4. **服务器上唯一允许的手工改动是 `/opt/yunhan-deploy/.env`**（环境变量 / 密钥），
->    以 `deploy` 身份编辑，权限 `600`；rsync 不会覆盖它。
+>    以 `deploy` 身份编辑，权限 `600`；所有 workflow 都不会覆盖它。
 > 5. 回滚同样走 Actions（`Rollback` workflow），不在服务器上手工切版本。
 
 ## 文档导航
@@ -29,7 +31,7 @@
 
 | 禁止入库 | 说明 |
 |---|---|
-| 真实 `.env`、`*.pem` / `*.key` / `*.p12` / `id_rsa*` 等密钥文件 | `.gitignore` 已忽略；`rsync` 也排除 `.env` |
+| 真实 `.env`、`*.pem` / `*.key` / `*.p12` / `id_rsa*` 等密钥文件 | `.gitignore` 已忽略；全局同步白名单不含 `.env`，`.env` 从不入库、不传输 |
 | 真实口令、私钥、PAT、SMTP/SMS 账密、云厂商 AK/SK | 只写进 `.env` 或 Actions Secrets；`.env.example` 里对应变量**必须留空** |
 | 服务器公网 IP、真实客户数据、数据库转储 | 文档里用 `<服务器IP>`、`admin@example.com` 等占位符 |
 | 能定位到个人的内部信息 | 提交记录里的作者姓名与邮箱也是公开的 |
@@ -85,7 +87,7 @@
   - `/usr/bin/systemctl reload nginx`
 - **nginx 站点配置**：`/etc/nginx/conf.d/{00-default,yunhan-*.conf}`、`/etc/nginx/snippets/yunhan-ssl.conf`
   都是指向 `/opt/yunhan-deploy/nginx/...` 的符号链接（`scripts/setup-ssl.sh` 首次建立）。
-  所以 GHA 把仓库 rsync 到 `/opt/yunhan-deploy` 后，nginx 配置更新自动就位，部署脚本只需校验 + reload。
+  所以 `Deploy Global Config` workflow 把全局文件同步到 `/opt/yunhan-deploy` 后，nginx 配置更新自动就位并校验 reload。
 - **目录归属**：`/opt/yunhan-deploy`（含 `.env`、`state/`）、`/var/backups/yunhan` 全部归 `deploy:deploy`。
 
 > ⚠️ 安全提示：`deploy` 加入 `docker` 组后，本质上等价于 root（Docker 权限可挂载宿主机目录）。
@@ -97,9 +99,11 @@
 ```
 .
 ├── .github/workflows/
-│   ├── deploy.yml                 # yunhan-web：构建镜像 → 推送 → rsync + SSH（deploy 用户）部署
+│   ├── deploy-global.yml          # 全局文件专用（手动）：nginx/ scripts/ compose apps.conf initdb → 校验 + reload + 自检，失败自动恢复
+│   ├── deploy.yml                 # yunhan-web：构建镜像 → 推送 → SSH 调服务器 deploy.sh/selfcheck.sh（不 rsync 仓库）
 │   ├── deploy-admin.yml           # yunhan-admin：构建 api + web 两个镜像并部署
 │   ├── deploy-spar.yml            # yunhan-spar：构建 api + web 两个镜像并部署
+│   ├── backup.yml                 # 定时（每天北京时间 03:30）/ 手动触发服务器全局备份（scripts/backup.sh）
 │   └── rollback.yml               # 手动 dispatch：回滚某个应用到上一版本或指定 tag
 ├── docker-compose.yml             # 生产编排（全部只绑 127.0.0.1）
 ├── apps.conf                      # 应用注册表：app|services|域名|端口变量|默认端口|健康检查路径
@@ -125,11 +129,14 @@
 │   ├── bootstrap.sh               # 服务器一次性初始化（root）：软件/用户/目录/sudoers/ufw/swap
 │   ├── setup-ssl.sh               # 首次签 Let's Encrypt 证书 + 建立 nginx 符号链接（root）
 │   ├── harden-ssh.sh              # 上线稳定后禁用 root SSH 登录与密码登录（root，一次性）
-│   ├── deploy.sh                  # 部署（deploy 用户）：拉镜像 → 起容器 → 健康自检 → nginx 重载 → HTTPS 自检 → 记录版本；失败自动回滚
+│   ├── deploy.sh                  # 应用部署（deploy）：拉镜像 → 起容器 → 健康自检 → nginx reload/HTTPS 自检 → 记录版本；失败自动回滚容器
 │   ├── rollback.sh                # 回滚到上一版本/指定 tag（Rollback workflow 或自检失败时调用）
-│   ├── recover.sh                 # 部署失败兜底恢复：回到 state/current 版本 + 恢复 nginx 备份 + 自检（workflow 失败时调用）
+│   ├── recover.sh                 # 应用部署失败兜底恢复：回到 state/current 版本 + 自检（workflow 失败时调用）
 │   ├── selfcheck.sh               # 部署后只读自检：版本记录 / 容器 healthy / 直连健康 / 经 nginx 的 HTTPS 可达
-│   ├── lib.sh                     # 公共函数：apps.conf 解析 / 健康检查 / HTTPS 检查 / nginx 备份恢复
+│   ├── global-apply.sh            # 全局配置应用与自检（Deploy Global 调用）：compose 语法 / nginx -t+reload / 已部署应用逐个 selfcheck
+│   ├── global-recover.sh          # 全局配置失败恢复：从 state/global-prev 还原 nginx/scripts/compose/apps.conf 并 reload
+│   ├── backup.sh                  # 全局备份（Backup workflow 调用）：PostgreSQL / Redis / 上传卷 / .env + 过期清理
+│   ├── lib.sh                     # 公共函数：apps.conf 解析 / 健康检查 / HTTPS 检查
 │   ├── secret-scan.sh             # 敏感信息门禁（工作区 / --history 全历史）
 │   └── ci/
 │       └── clone-gitee.sh         # Actions 构建阶段从 Gitee 拉源码（GITEE_USER/GITEE_TOKEN 认证）
@@ -141,14 +148,37 @@
 
 ## 部署原理
 
-1. 手动触发 workflow（Actions → 对应 deploy workflow → **Run workflow**，可指定源码 ref；push `main` 不会自动部署）
+### A. 应用部署（`Deploy yunhan-web` / `Deploy yunhan-admin` / `Deploy yunhan-spar`）
+
+> 只做"构建镜像 + 切换该应用容器"，**不再 rsync 任何仓库文件**；全局文件由 `Deploy Global Config` 单独维护。
+
+1. 手动触发 workflow（Actions → 对应 Deploy workflow → **Run workflow**，可指定源码 ref；push `main` 不会自动部署）
 2. Actions 用 `scripts/ci/clone-gitee.sh` 从 Gitee 拉取对应源码（私有仓库经 Secrets `GITEE_USER` / `GITEE_TOKEN` 认证；凭据走 `http.extraHeader`，不进 URL、不落 `.git/config`），再用源仓库自带的 Dockerfile 构建镜像
 3. 镜像推到 GHCR，**tag = 源码 commit SHA（12 位）**，不使用 `latest`
-4. Actions 以 **`deploy` 用户** SSH：先把服务器现有 nginx 配置备份到 `state/nginx-prev` → rsync 本仓库到 `/opt/yunhan-deploy` → 执行 `bash scripts/deploy.sh <app> <tag>` → 执行 `bash scripts/selfcheck.sh <app> <tag>` 复核
+4. Actions 以 **`deploy` 用户** SSH 到服务器执行 `bash scripts/deploy.sh <app> <tag>`，再执行 `bash scripts/selfcheck.sh <app> <tag>` 复核
 5. 服务器 `deploy.sh`：`docker compose pull` → `up -d` → 直连健康自检（`http://127.0.0.1:<端口><health_path>`，轮询 60s）→ `nginx -t` + reload → HTTPS 可访问自检（`https://<域名><health_path>`，`curl --resolve` 强制到 127.0.0.1，验证 TLS + 反代 + 后端全链路）→ 全部通过才记录版本
-6. 任一步失败自动恢复：恢复 `state/nginx-prev` 里的 nginx 配置并 reload → 容器切回 `state/<app>.current` 记录的上一版本 → 再次健康 + HTTPS 自检。workflow 还有兜底：`selfcheck.sh` 不通过时调 `rollback.sh` 回上一版；部署步骤/前序步骤异常时调 `recover.sh` 确保回到上一成功版本。（`deploy.sh` 内用 `flock` 串行，多个部署同时触发不会打架）
+6. 失败自动回滚容器：切回 `state/<app>.current` 记录的上一版本 → 再次健康 + HTTPS 自检（首次部署失败则停止本次容器）。workflow 还有兜底：`selfcheck.sh` 不通过 → `rollback.sh` 回上一版；部署步骤异常 → `recover.sh` 确保回到上一成功版本。（`deploy.sh` 内用 `flock` 串行，多个部署同时触发不会打架）
 
-> 源码版本（第 3 步的 tag）与镜像一一对应，回滚就是切回旧 tag，可复现。
+> 前提：服务器上 `/opt/yunhan-deploy` 的全局文件（compose / apps.conf / nginx / scripts）由 `Deploy Global Config` workflow 同步（首次由步骤 3 的 git clone 放入）。改了全局文件要先跑 `Deploy Global Config` 再跑应用部署。
+
+### B. 全局配置更新（`Deploy Global Config`，手动 workflow_dispatch）
+
+> 管「不属于某个应用」的文件：`nginx/`（全部站点 + snippets）、`scripts/`、`docker-compose.yml`、`apps.conf`、`initdb/`、`.env.example`。与单个应用的 Deploy workflow 彻底分开，互不干扰。
+
+1. 手动触发 `Deploy Global Config`（push `main` 不会自动触发）
+2. Actions 以 `deploy` 用户 SSH：先备份服务器当前全局文件到 `state/global-prev/` → 只 rsync 上述路径（不碰 `.env`、`state/`）
+3. 服务器 `scripts/global-apply.sh`：校验 `docker-compose.yml` 语法（`docker compose config --quiet`）→ `nginx -t` + reload → 对已部署应用（存在 `state/<app>.current`）逐个执行 `selfcheck.sh`
+4. 任一步失败：`scripts/global-recover.sh` 从 `state/global-prev` 还原 nginx / scripts / compose / apps.conf 并 reload nginx；workflow 也有兜底恢复步骤（含服务器还没有 `global-recover.sh` 时内联恢复）
+5. 与 `deploy.sh` 共用服务器锁 `state/.deploy.lock`：全局更新与应用部署自动串行，不会互相踩
+
+### C. 数据备份（`Backup`，每天北京时间 03:30 定时 + 手动）
+
+- `.github/workflows/backup.yml` 定时（cron `30 19 * * *` UTC）或手动触发，SSH 以 `deploy` 执行 `scripts/backup.sh`
+- 备份内容：PostgreSQL 各库 `pg_dump -Fc`、Redis 快照、上传数据卷 tar.gz、`.env`（600）；默认保留 14 天（`BACKUP_KEEP_DAYS`），写入 `/var/backups/yunhan`
+- 脚本可通过 `Deploy Global Config` 随 `scripts/` 一起更新；`BACKUP_PG_DBS` / `BACKUP_UPLOAD_VOLUMES` 在服务器 `.env` 按需追加（默认已含现有 2 库 2 卷）
+- 注意：GitHub 公共仓库 60 天无提交会被停用 schedule，需要时手动 Run 或保持仓库有提交
+
+> 源码版本（应用部署第 3 步的 tag）与镜像一一对应，回滚就是切回旧 tag，可复现。
 > 对 admin / spar：`<app>-api` 与 `<app>-web` 共用同一个 tag，始终是同一份源码构建的。
 
 ---
@@ -362,18 +392,22 @@ GHCR 包默认私有，服务器匿名拉取会失败。以下 5 个包都要处
 | 触发 | 效果 |
 |---|---|
 | push 本仓库 `main` | **不会自动部署**；push 后需到 Actions 手动 Run workflow |
-| 手动触发对应 deploy workflow（ref 填 `main`） | 自动构建并部署对应应用 |
+| 手动触发 `Deploy <app>`（ref 填 `main`） | 构建该应用镜像并部署容器（不碰全局文件） |
 | 想用 `dev` / `test` 的内容试部署 | 手动 Run workflow，ref 填 `dev` / `test` |
+| 改了全局文件（`nginx/`、`scripts/`、`docker-compose.yml`、`apps.conf`、`initdb/`、`.env.example`） | **必须**手动触发 `Deploy Global Config` 才会同步生效；改完后先跑它，再按需跑应用部署 |
+| 备份 | `Backup` workflow 每天自动跑；也可手动 Run |
+| 回滚 | `Rollback` workflow（见下方回滚章节） |
 
 **允许 vs 禁止**（root 禁用后尤其重要）：
 
 | 操作 | 允许 | 说明 |
 |---|---|---|
-| 改 `.env`（密钥、端口、日志级别、SMTP/短信等环境变量） | ✅ 服务器手工 | 以 `deploy` 身份编辑；`chmod 600`；rsync 不覆盖；改完在 Actions 重新部署生效 |
-| 改 `docker-compose.yml` / `nginx/` / `scripts/` / `initdb/` / workflow | ❌ 服务器手工 | 一律改本仓库 → push `main` → Actions 手动 Run workflow 同步 |
+| 改 `.env`（密钥、端口、日志级别、SMTP/短信/备份参数等环境变量） | ✅ 服务器手工 | 以 `deploy` 身份编辑；`chmod 600`；任何 workflow 都不覆盖它；改完在 Actions 重新部署生效 |
+| 改 `docker-compose.yml` / `nginx/` / `scripts/` / `initdb/` / 备份脚本 | ❌ 服务器手工 | 改本仓库 → push `main` → Actions 手动 Run **`Deploy Global Config`** |
+| 改应用代码 / 镜像 | ❌ 服务器手工 | 在源码仓库合并后，到 Actions 手动 Run 对应 `Deploy <app>` |
 | 手动 `docker compose up/down/pull`、改 `/etc/nginx/conf.d/*` 文件、改 systemd | ❌ | 会被下次 GHA 同步覆盖或造成漂移；nginx 文件是符号链接，不要删 |
-| 服务器上 `git pull` / 改仓库文件 | ❌ | rsync `--delete` 会以 Git `main` 为准覆盖 |
-| 查日志 / 看状态 / 备份 | ✅ | 以 `deploy` 身份 `docker compose logs`、`docker ps`、`docker exec` 等只读/备份操作 |
+| 服务器上 `git pull` / 改仓库文件 | ❌ | `Deploy Global Config` 以 Git `main` 为准覆盖；应用 workflow 不更新服务器文件 |
+| 查日志 / 看状态 / 只读备份检查 | ✅ | 以 `deploy` 身份 `docker compose logs`、`docker ps`、`docker exec` 等只读/备份操作 |
 
 ## 数据库与数据
 
@@ -383,27 +417,31 @@ GHCR 包默认私有，服务器匿名拉取会失败。以下 5 个包都要处
 - `initdb/postgres/sql/` 是两项目 `deploy/initdb/postgres/` 的快照，schema 有更新时需手动同步；
   严禁在已有数据的服务器上删 `yunhan-postgres-data` 卷来"重建"（会清空业务数据）。
 - 上传文件在命名卷 `yunhan-admin-upload` / `yunhan-spar-upload`。
-- 备份（以 `deploy` 身份执行，备份目录 `/var/backups/yunhan` 归 deploy）：
-
-```bash
-ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP>
-# 数据库
-docker exec yunhan-postgres pg_dump -U yunhan -Fc yunhan_admin > /var/backups/yunhan/admin-$(date +%F).dump
-docker exec yunhan-postgres pg_dump -U yunhan -Fc yunhan_spar  > /var/backups/yunhan/spar-$(date +%F).dump
-# 上传文件
-docker run --rm -v yunhan-admin-upload:/data -v /var/backups/yunhan:/backup alpine \
-  tar czf /backup/admin-upload-$(date +%F).tgz -C /data .
-```
+- 备份统一走 **`Backup` workflow**（`.github/workflows/backup.yml`：每天北京时间 03:30 定时 + 手动 `Run workflow`），
+  由它 SSH 以 `deploy` 执行服务器 `scripts/backup.sh`：
+  - PostgreSQL 各业务库 `pg_dump -Fc`（默认 `${ADMIN_DB_NAME}`、`${SPAR_DB_NAME}`，可用 `.env` 的 `BACKUP_PG_DBS` 覆盖）
+  - Redis 快照（`redis-cli SAVE` 后导出 `dump.rdb`）
+  - 上传卷 `tar.gz`（默认 `yunhan-admin-upload`、`yunhan-spar-upload`，可用 `BACKUP_UPLOAD_VOLUMES` 覆盖）
+  - `.env` 备份（权限 600，含密钥，勿外传）
+  - 默认写入 `/var/backups/yunhan`（目录属 `deploy`，权限 700），保留 14 天（`BACKUP_KEEP_DAYS`，0 = 不清理）
+  - 脚本随 `Deploy Global Config` 更新；备份只在本机，尚未接入异地/对象存储
+  - 恢复示例：`docker exec -i yunhan-postgres pg_restore -U yunhan -d <db> --clean < postgres-<db>-<TS>.dump`
+- 手动补跑一次：Actions → `Backup` → Run workflow；查看备份列表（服务器 · deploy）：`ls -lht /var/backups/yunhan | head`
 
 ## 回滚
 
-### 自动回滚（部署失败时，无需人工）
+### 自动回滚 / 自动恢复（失败时，无需人工）
 
-- `deploy.sh` 任何一步失败（`compose up` / 直连健康检查 / `nginx -t` / `nginx reload` / HTTPS 可访问自检）都会自动恢复到部署前状态：
-  恢复 `state/nginx-prev` 的 nginx 配置并 reload → 容器切回 `state/<app>.current` 的上一版本 → 再次健康 + HTTPS 自检；结果写入 `state/<app>.history`。
-- workflow 兜底：部署后 `selfcheck.sh` 不通过 → `rollback.sh` 回上一版；部署步骤或 rsync/备份等前序步骤异常 → `recover.sh` 确保回到上一成功版本。
-- 首次部署失败（还没有上一版本）：停止本次启动的容器，不让坏版本反复重启；nginx 配置同时恢复。
+**应用部署失败（容器回滚）**：
+- `deploy.sh` 任一步失败（`compose up` / 直连健康检查 / `nginx -t` / `nginx reload` / HTTPS 可访问自检）都会自动切回 `state/<app>.current` 的上一版本 → 再次健康 + HTTPS 自检；结果写入 `state/<app>.history`。
+- workflow 兜底：部署后 `selfcheck.sh` 不通过 → `rollback.sh` 回上一版；部署步骤异常 → `recover.sh` 确保回到上一成功版本。
+- 首次部署失败（还没有上一版本）：停止本次启动的容器，不让坏版本反复重启。
 - 回滚后仍不健康/HTTPS 不通时，Actions 日志和 `state/<app>.history` 会明确标出，需人工按日志排查。
+
+**全局配置失败（全局文件回滚）**：
+- `Deploy Global Config` 在同步前把服务器上的 `nginx/`、`scripts/`、`initdb/`、`docker-compose.yml`、`apps.conf` 备份到 `state/global-prev/`。
+- `global-apply.sh` 校验 compose 语法、`nginx -t` / reload、对已部署应用逐个 `selfcheck.sh`；任一步失败会自动调用 `global-recover.sh` 还原 `state/global-prev` 并 reload nginx；workflow 也有失败兜底步骤。
+- 全局恢复只还原全局文件，不改动应用容器版本（容器由 `state/<app>.current` 决定）。
 
 ### 手动回滚
 
@@ -436,8 +474,9 @@ docker run --rm -v yunhan-admin-upload:/data -v /var/backups/yunhan:/backup alpi
 | 4 | `.github/workflows/deploy-yunhan-orderly.yml` | 复制 `deploy-admin.yml`（双镜像）或 `deploy.yml`（单镜像）改名（`sed` 一行生成） |
 | 5 | `.env.example` + 服务器 `.env` | 补端口变量（`ORDERLY_WEB_PORT=10083`）与新应用密钥变量 |
 
-服务器侧只需 3 步（详见手册）：DNS 加 A 记录 → root 执行一次 `./scripts/setup-ssl.sh <新域名>`
-（自动签证书 + 建 nginx 符号链接）→ 以 deploy 补 `.env` 并在 Actions 触发新 workflow。
+服务器侧只需 3 步（详见手册）：DNS 加 A 记录 → 在 Actions 手动 Run **`Deploy Global Config`**
+（同步新 `apps.conf` / `docker-compose.yml` / `nginx/conf.d/<app>.conf` / scripts 并 reload nginx）→ root 执行一次
+`./scripts/setup-ssl.sh <新域名>`（首次签证书 + 建 nginx 符号链接）→ 以 deploy 补 `.env`（含 `BACKUP_PG_DBS` / `BACKUP_UPLOAD_VOLUMES` 如适用）并手动触发新应用的 `Deploy` workflow。
 
 ## 本地自检
 

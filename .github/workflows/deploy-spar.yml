@@ -4,6 +4,8 @@ name: Deploy yunhan-spar
 # 触发方式：仅手动触发（GitHub → Actions → 本 workflow → Run workflow）
 #   手动 workflow_dispatch → 可指定 yunhan-spar 的 ref（main / test / dev / commit）
 #   推送到本仓库 main 不会自动构建/部署，避免改文档等无关提交误发版
+# 范围：本 workflow 只负责构建并推送该应用镜像 → 服务器侧 deploy.sh / selfcheck.sh（不再 rsync 仓库）；
+#       全局文件（nginx/ scripts/ docker-compose.yml apps.conf initdb 备份脚本）由 Deploy Global workflow 单独同步。
 #
 # 镜像：ghcr.io/<owner>/yunhan-spar-api:<commit SHA 12位>
 #       ghcr.io/<owner>/yunhan-spar-web:<commit SHA 12位>
@@ -94,9 +96,6 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
-      - name: 检出部署仓库
-        uses: actions/checkout@v4
-
       - name: 配置 SSH
         env:
           SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
@@ -111,29 +110,7 @@ jobs:
           chmod 600 ~/.ssh/deploy_key
           ssh-keyscan -p "${SSH_PORT:-22}" -H "${SSH_HOST}" >> ~/.ssh/known_hosts
 
-      - name: 备份服务器现有 nginx 配置（供失败自动恢复）
-        env:
-          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
-          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
-          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
-        run: |
-          set -euo pipefail
-          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
-            'cd /opt/yunhan-deploy && mkdir -p state && if [ -d nginx ]; then rm -rf state/nginx-prev && cp -a nginx state/nginx-prev && echo "已备份 nginx 配置 -> state/nginx-prev"; else echo "服务器暂无 nginx 目录，跳过备份"; fi'
-
-      - name: 同步部署文件到服务器
-        env:
-          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
-          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
-          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
-        run: |
-          set -euo pipefail
-          rsync -az --delete \
-            --exclude '.git' --exclude '.env' --exclude 'state' \
-            -e "ssh -p ${SSH_PORT:-22} -i ~/.ssh/deploy_key" \
-            ./ "${SSH_USER}@${SSH_HOST}:/opt/yunhan-deploy/"
-
-      - name: 执行部署脚本（自检 + 失败自动回滚）
+      - name: 执行部署脚本（服务器侧健康自检 + 失败自动回滚容器）
         id: deploy
         env:
           SSH_HOST: ${{ secrets.DEPLOY_HOST }}
@@ -170,17 +147,6 @@ jobs:
 
       - name: 部署步骤失败兜底恢复（确保回到上一成功版本）
         if: failure() && steps.deploy.outcome == 'failure'
-        env:
-          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
-          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
-          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
-        run: |
-          set -euo pipefail
-          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
-            "cd /opt/yunhan-deploy && bash scripts/recover.sh yunhan-spar"
-
-      - name: 部署前序步骤失败兜底恢复（同步/备份/SSH 异常）
-        if: failure() && steps.deploy.outcome != 'failure' && steps.verify.outcome != 'failure'
         env:
           SSH_HOST: ${{ secrets.DEPLOY_HOST }}
           SSH_PORT: ${{ secrets.DEPLOY_PORT }}

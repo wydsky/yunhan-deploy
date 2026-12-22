@@ -4,11 +4,11 @@
 #  （GitHub Actions 的 deploy job 在部署步骤失败时自动调用；也可人工以 deploy 运行）
 #  用法：bash scripts/recover.sh <app>
 #
-#  做三件事（幂等，可重复执行）：
+#  做两件事（幂等，可重复执行）：
 #    1) 以 state/<app>.current 记录的版本重新拉起容器（首次部署失败则停止本次容器）
-#    2) 若存在部署前备份 state/nginx-prev，恢复 nginx 配置并校验 + reload
-#    3) 健康自检 + 经宿主机 nginx 的 HTTPS 可访问自检
-#  注意：deploy.sh 自身失败时已做一轮回滚；本脚本是 workflow 层兜底（如 ssh 中断、脚本异常）。
+#    2) 健康自检 + 经宿主机 nginx 的 HTTPS 可访问自检
+#  注意：全局文件（nginx/scripts/compose/apps.conf）由 Deploy Global workflow 管理，
+#        本脚本不修改它们；deploy.sh 自身失败时已做一轮容器回滚，本脚本是 workflow 层兜底。
 # ==============================================================================
 set -euo pipefail
 
@@ -79,14 +79,7 @@ else
   IMAGE_TAG="${IMAGE_TAG:-unknown}" docker compose stop "${SERVICES[@]}" >/dev/null 2>&1 || true
 fi
 
-# 2) 恢复部署前的 nginx 配置备份
-if [ -d "state/nginx-prev" ]; then
-  if ! restore_nginx_backup; then
-    echo "!! 恢复 nginx 配置备份失败，请人工检查 /etc/nginx 与 /opt/yunhan-deploy/nginx" >&2
-  fi
-fi
-
-# 3) 经 nginx 的 HTTPS 可访问自检
+# 2) 经 nginx 的 HTTPS 可访问自检
 if [ -n "$CURRENT" ]; then
   if nginx_managed; then
     if ! check_via_nginx "兜底恢复 ${CURRENT}"; then

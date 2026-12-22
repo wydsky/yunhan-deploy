@@ -15,18 +15,19 @@
 #    - nginx 站点配置通过 /etc/nginx/conf.d 符号链接指向本仓库 nginx/，
 #      由 scripts/setup-ssl.sh 首次建立；本脚本只做校验 + reload
 #
-#  流程（任何一步失败都会自动恢复到部署前状态）：
+#  流程（任何一步失败都会自动回滚容器）：
 #    1) pull 镜像（失败 = 现网未变更，直接退出）
 #    2) compose up -d
 #    3) 健康自检：直连 http://127.0.0.1:<port><health_path> 返回 2xx（轮询 60s）
 #    4) nginx -t + reload，并做 HTTPS 可访问自检：
 #         https://<domain><health_path>（--resolve 强制解析到 127.0.0.1，验证 TLS + 反代 + 后端全链路）
 #    5) 全部通过才记录 state/<app>.current / previous / history
-#  失败恢复（自动回滚）：
-#    - 恢复部署前 nginx 配置备份 state/nginx-prev（workflow 在 rsync 前生成）并 reload
+#  失败恢复（自动回滚容器）：
 #    - 容器切回 state/<app>.current 记录的上一版本，并再次做健康 + HTTPS 自检
 #    - 首次部署（无上一版本）：停止本次启动的容器，避免坏版本反复重启
 #    - 回滚结果写入 state/<app>.history；回滚失败会明确提示人工介入
+#  注意：nginx/compose/apps.conf/scripts 等全局文件由 Deploy Global workflow 同步，
+#        本脚本不修改它们（部署失败不会回滚全局配置）。
 # ==============================================================================
 set -euo pipefail
 
@@ -89,28 +90,19 @@ fi
 HISTORY="state/${APP}.history"
 
 # ------------------------------------------------------------------------------
-# 自动回滚：恢复 nginx 配置备份 -> 容器切回上一版本 -> 再次健康 + HTTPS 自检
+# 自动回滚：容器切回上一版本 -> 再次健康 + HTTPS 自检
 # 参数：<失败原因代码>（history 记录用）
 # 返回：0 恢复成功；非 0 恢复失败或首次部署无上一版本（需人工介入）
 # ------------------------------------------------------------------------------
 rollback_to_prev() {
   local reason="$1"
   echo "" >&2
-  echo "==> 部署失败（原因：${reason}），开始自动恢复..." >&2
+  echo "==> 部署失败（原因：${reason}），开始自动回滚容器..." >&2
 
-  echo "    [1/4] 最近容器日志：" >&2
+  echo "    [1/3] 最近容器日志：" >&2
   docker compose logs --tail 40 "${SERVICES[@]}" >&2 || true
 
-  echo "    [2/4] 恢复部署前 nginx 配置" >&2
-  if [ -d "state/nginx-prev" ]; then
-    if ! restore_nginx_backup; then
-      echo "    !! nginx 配置恢复未成功；运行中的 nginx 可能仍为旧配置，请人工检查 /etc/nginx" >&2
-    fi
-  else
-    echo "    （无 state/nginx-prev 备份：nginx 配置文件保持现状；运行中的 nginx 未重新加载）" >&2
-  fi
-
-  echo "    [3/4] 回滚容器" >&2
+  echo "    [2/3] 回滚容器" >&2
   if [ -z "$PREV" ]; then
     echo "    !! 首次部署，无上一版本可回滚；停止本次启动的容器（${SERVICES[*]}）避免反复重启" >&2
     IMAGE_TAG="$TAG" docker compose stop "${SERVICES[@]}" >/dev/null 2>&1 || true
@@ -129,7 +121,7 @@ rollback_to_prev() {
     return 1
   fi
 
-  echo "    [4/4] 校验回滚后的服务状态" >&2
+  echo "    [3/3] 校验回滚后的服务状态" >&2
   if nginx_managed; then
     if check_via_nginx "回滚后 ${PREV}"; then
       echo "==> 自动回滚成功：${APP} 已恢复到 ${PREV}（容器健康 + HTTPS 可访问）" >&2
@@ -185,7 +177,7 @@ if [ -f "nginx/conf.d/${APP}.conf" ]; then
   else
     if ! nginx_out="$(sudo -n /usr/sbin/nginx -t 2>&1)"; then
       echo "$nginx_out" >&2
-      echo "!! nginx -t 失败（若提示 sudo 需要密码，确认 /etc/sudoers.d/yunhan-deploy 已由 bootstrap.sh 写入）" >&2
+      echo "!! nginx -t 失败（nginx 配置属全局文件，由 Deploy Global workflow 校验与同步；若提示 sudo 需要密码，确认 /etc/sudoers.d/yunhan-deploy 已由 bootstrap.sh 写入）" >&2
       rollback_to_prev "nginx-test" || true
       exit 1
     fi
