@@ -21,6 +21,7 @@ jobs:
   backup:
     name: 服务器数据备份
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: production
     steps:
       - name: 配置 SSH

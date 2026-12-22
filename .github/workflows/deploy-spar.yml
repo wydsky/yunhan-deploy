@@ -94,6 +94,7 @@ jobs:
     name: 部署到服务器
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     environment: production
     steps:
       - name: 配置 SSH

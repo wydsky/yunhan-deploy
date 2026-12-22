@@ -22,6 +22,7 @@ jobs:
   deploy-global:
     name: 同步并应用全局配置
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: production
     steps:
       - name: 检出部署仓库

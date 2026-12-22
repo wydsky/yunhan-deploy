@@ -146,9 +146,33 @@ if [ -n "${REGISTRY_USER:-}" ] && [ -n "${REGISTRY_TOKEN:-}" ]; then
   echo "$REGISTRY_TOKEN" | docker login "${IMAGE_REGISTRY%%/*}" -u "$REGISTRY_USER" --password-stdin
 fi
 
-echo "==> [1/5] 拉取镜像"
-if ! IMAGE_TAG="$TAG" docker compose pull "${SERVICES[@]}"; then
-  echo "!! 拉取镜像失败（现网未变更，无需回滚）：请检查镜像是否存在、GHCR 包是否 Public 或 REGISTRY 凭据" >&2
+echo "==> [1/5] 拉取镜像（单次超时 ${PULL_TIMEOUT:-300}s，最多尝试 ${PULL_RETRIES:-2} 次）"
+# 说明：docker compose pull 在非 TTY（GitHub Actions 日志）里会把进度刷新逐行打印，
+#       网络慢/卡住时会刷出成千上万行 "Downloading xMB"。这里用 --quiet 只输出结果，
+#       并用 timeout 限制单次耗时；失败/超时会自动重试（已下载层会复用）。
+PULL_QUIET=()
+if docker compose pull --help 2>&1 | grep -q -- '--quiet'; then
+  PULL_QUIET=(--quiet)
+fi
+PULL_TIMEOUT="${PULL_TIMEOUT:-300}"
+PULL_RETRIES="${PULL_RETRIES:-2}"
+pull_ok=0
+for attempt in $(seq 1 "$PULL_RETRIES"); do
+  if command -v timeout >/dev/null 2>&1; then
+    if IMAGE_TAG="$TAG" timeout "$PULL_TIMEOUT" docker compose pull "${PULL_QUIET[@]}" "${SERVICES[@]}"; then
+      pull_ok=1
+      break
+    fi
+  else
+    if IMAGE_TAG="$TAG" docker compose pull "${PULL_QUIET[@]}" "${SERVICES[@]}"; then
+      pull_ok=1
+      break
+    fi
+  fi
+  echo "!! 第 ${attempt}/${PULL_RETRIES} 次拉取镜像失败或超时（单次上限 ${PULL_TIMEOUT}s）" >&2
+done
+if [ "$pull_ok" -ne 1 ]; then
+  echo "!! 拉取镜像失败（现网未变更，无需回滚）：请检查镜像是否存在、GHCR 包是否 Public / REGISTRY 凭据，服务器到 ${IMAGE_REGISTRY%%/*} 的网络是否可用（必要时改 .env 的 IMAGE_REGISTRY 走国内仓库）" >&2
   echo "$(now_ts) ${APP} ${TAG} failed reason=pull (no change)" >> "$HISTORY"
   exit 1
 fi

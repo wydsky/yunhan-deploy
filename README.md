@@ -156,7 +156,7 @@
 2. Actions 用 `scripts/ci/clone-gitee.sh` 从 Gitee 拉取对应源码（私有仓库经 Secrets `GITEE_USER` / `GITEE_TOKEN` 认证；凭据走 `http.extraHeader`，不进 URL、不落 `.git/config`），再用源仓库自带的 Dockerfile 构建镜像
 3. 镜像推到 GHCR，**tag = 源码 commit SHA（12 位）**，不使用 `latest`
 4. Actions 以 **`deploy` 用户** SSH 到服务器执行 `bash scripts/deploy.sh <app> <tag>`，再执行 `bash scripts/selfcheck.sh <app> <tag>` 复核
-5. 服务器 `deploy.sh`：`docker compose pull` → `up -d` → 直连健康自检（`http://127.0.0.1:<端口><health_path>`，轮询 60s）→ `nginx -t` + reload → HTTPS 可访问自检（`https://<域名><health_path>`，`curl --resolve` 强制到 127.0.0.1，验证 TLS + 反代 + 后端全链路）→ 全部通过才记录版本
+5. 服务器 `deploy.sh`：`docker compose pull --quiet`（单次超时 `PULL_TIMEOUT=300s`，失败/超时自动重试 `PULL_RETRIES=2` 次，避免非 TTY 日志刷屏或无限卡住）→ `up -d` → 直连健康自检（`http://127.0.0.1:<端口><health_path>`，轮询 60s）→ `nginx -t` + reload → HTTPS 可访问自检（`https://<域名><health_path>`，`curl --resolve` 强制到 127.0.0.1，验证 TLS + 反代 + 后端全链路）→ 全部通过才记录版本
 6. 失败自动回滚容器：切回 `state/<app>.current` 记录的上一版本 → 再次健康 + HTTPS 自检（首次部署失败则停止本次容器）。workflow 还有兜底：`selfcheck.sh` 不通过 → `rollback.sh` 回上一版；部署步骤异常 → `recover.sh` 确保回到上一成功版本。（`deploy.sh` 内用 `flock` 串行，多个部署同时触发不会打架）
 
 > 前提：服务器上 `/opt/yunhan-deploy` 的全局文件（compose / apps.conf / nginx / scripts）由 `Deploy Global Config` workflow 同步（首次由步骤 3 的 git clone 放入）。改了全局文件要先跑 `Deploy Global Config` 再跑应用部署。

@@ -28,6 +28,7 @@ jobs:
   rollback:
     name: 回滚 ${{ inputs.app }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: production
     steps:
       - name: 配置 SSH
