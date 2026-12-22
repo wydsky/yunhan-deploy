@@ -343,6 +343,8 @@ ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP> \
 - https://admin.yunhanxx.com
 - https://spar.yunhanxx.com
 
+> 首次部署前还必须在服务器 `.env` 临时设置 `ENFORCE_INITIAL_PASSWORD_CHANGE=false`（否则 admin-api / spar-api 检测到管理员仍是初始口令 `admin123` 会拒绝启动）；部署成功并登录改掉全部初始口令后，**务必改回 `true` 并重新部署 admin / spar**，可用它验证改密已生效。完整步骤见 `docs/首次上线操作手册.md` 8.2 / 8.7。
+
 **首次启动生成的初始账号（务必第一时间改密）：**
 
 - yunhan-admin：`admin / admin123`
