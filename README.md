@@ -125,8 +125,11 @@
 │   ├── bootstrap.sh               # 服务器一次性初始化（root）：软件/用户/目录/sudoers/ufw/swap
 │   ├── setup-ssl.sh               # 首次签 Let's Encrypt 证书 + 建立 nginx 符号链接（root）
 │   ├── harden-ssh.sh              # 上线稳定后禁用 root SSH 登录与密码登录（root，一次性）
-│   ├── deploy.sh                  # 部署（deploy 用户）：拉镜像 → 起容器 → 健康检查 → nginx 重载 → 记录版本
-│   ├── rollback.sh                # 回滚到上一版本（由 Rollback workflow 调用）
+│   ├── deploy.sh                  # 部署（deploy 用户）：拉镜像 → 起容器 → 健康自检 → nginx 重载 → HTTPS 自检 → 记录版本；失败自动回滚
+│   ├── rollback.sh                # 回滚到上一版本/指定 tag（Rollback workflow 或自检失败时调用）
+│   ├── recover.sh                 # 部署失败兜底恢复：回到 state/current 版本 + 恢复 nginx 备份 + 自检（workflow 失败时调用）
+│   ├── selfcheck.sh               # 部署后只读自检：版本记录 / 容器 healthy / 直连健康 / 经 nginx 的 HTTPS 可达
+│   ├── lib.sh                     # 公共函数：apps.conf 解析 / 健康检查 / HTTPS 检查 / nginx 备份恢复
 │   ├── secret-scan.sh             # 敏感信息门禁（工作区 / --history 全历史）
 │   └── ci/
 │       └── clone-gitee.sh         # Actions 构建阶段从 Gitee 拉源码（GITEE_USER/GITEE_TOKEN 认证）
@@ -141,9 +144,9 @@
 1. 手动触发 workflow（Actions → 对应 deploy workflow → **Run workflow**，可指定源码 ref；push `main` 不会自动部署）
 2. Actions 用 `scripts/ci/clone-gitee.sh` 从 Gitee 拉取对应源码（私有仓库经 Secrets `GITEE_USER` / `GITEE_TOKEN` 认证；凭据走 `http.extraHeader`，不进 URL、不落 `.git/config`），再用源仓库自带的 Dockerfile 构建镜像
 3. 镜像推到 GHCR，**tag = 源码 commit SHA（12 位）**，不使用 `latest`
-4. Actions 以 **`deploy` 用户** SSH：rsync 本仓库到 `/opt/yunhan-deploy`，再执行 `bash scripts/deploy.sh <app> <tag>`
-5. 服务器：`docker compose pull` → `up -d` → 健康检查 → 校验并 reload 宿主机 nginx → 记录版本
-6. 健康检查失败自动回滚到上一个版本（`deploy.sh` 内用 `flock` 串行，多个部署同时触发不会打架）
+4. Actions 以 **`deploy` 用户** SSH：先把服务器现有 nginx 配置备份到 `state/nginx-prev` → rsync 本仓库到 `/opt/yunhan-deploy` → 执行 `bash scripts/deploy.sh <app> <tag>` → 执行 `bash scripts/selfcheck.sh <app> <tag>` 复核
+5. 服务器 `deploy.sh`：`docker compose pull` → `up -d` → 直连健康自检（`http://127.0.0.1:<端口><health_path>`，轮询 60s）→ `nginx -t` + reload → HTTPS 可访问自检（`https://<域名><health_path>`，`curl --resolve` 强制到 127.0.0.1，验证 TLS + 反代 + 后端全链路）→ 全部通过才记录版本
+6. 任一步失败自动恢复：恢复 `state/nginx-prev` 里的 nginx 配置并 reload → 容器切回 `state/<app>.current` 记录的上一版本 → 再次健康 + HTTPS 自检。workflow 还有兜底：`selfcheck.sh` 不通过时调 `rollback.sh` 回上一版；部署步骤/前序步骤异常时调 `recover.sh` 确保回到上一成功版本。（`deploy.sh` 内用 `flock` 串行，多个部署同时触发不会打架）
 
 > 源码版本（第 3 步的 tag）与镜像一一对应，回滚就是切回旧 tag，可复现。
 > 对 admin / spar：`<app>-api` 与 `<app>-web` 共用同一个 tag，始终是同一份源码构建的。
@@ -393,6 +396,16 @@ docker run --rm -v yunhan-admin-upload:/data -v /var/backups/yunhan:/backup alpi
 ```
 
 ## 回滚
+
+### 自动回滚（部署失败时，无需人工）
+
+- `deploy.sh` 任何一步失败（`compose up` / 直连健康检查 / `nginx -t` / `nginx reload` / HTTPS 可访问自检）都会自动恢复到部署前状态：
+  恢复 `state/nginx-prev` 的 nginx 配置并 reload → 容器切回 `state/<app>.current` 的上一版本 → 再次健康 + HTTPS 自检；结果写入 `state/<app>.history`。
+- workflow 兜底：部署后 `selfcheck.sh` 不通过 → `rollback.sh` 回上一版；部署步骤或 rsync/备份等前序步骤异常 → `recover.sh` 确保回到上一成功版本。
+- 首次部署失败（还没有上一版本）：停止本次启动的容器，不让坏版本反复重启；nginx 配置同时恢复。
+- 回滚后仍不健康/HTTPS 不通时，Actions 日志和 `state/<app>.history` 会明确标出，需人工按日志排查。
+
+### 手动回滚
 
 走 GitHub Actions：**Actions → `Rollback` → Run workflow**，`app` 填应用名（`yunhan-web` / `yunhan-admin` / `yunhan-spar` 或以后 `apps.conf` 注册的新应用）：
 
