@@ -157,3 +157,27 @@ jobs:
           set -euo pipefail
           ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
             "cd /opt/yunhan-deploy && bash scripts/recover.sh yunhan-admin"
+
+  notify:
+    name: 推送构建结果（企业微信）
+    needs: [build, deploy]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 检出部署仓库
+        uses: actions/checkout@v4
+
+      - name: 推送构建/部署结果（成功失败都推）
+        continue-on-error: true
+        env:
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+          SCENE: 构建部署
+          TARGET: yunhan-admin
+          BUILD_RESULT: ${{ needs.build.result }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+          TAG: ${{ needs.build.outputs.tag }}
+          REF: ${{ inputs.ref }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash scripts/ci/notify-wecom.sh

@@ -74,3 +74,24 @@ jobs:
             fi
           done
           echo "==> 基础镜像同步完成"
+
+  notify:
+    name: 推送同步结果（企业微信）
+    needs: sync
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 检出部署仓库
+        uses: actions/checkout@v4
+
+      - name: 推送镜像同步结果（成功失败都推）
+        continue-on-error: true
+        env:
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+          SCENE: 基础镜像同步
+          BUILD_LABEL: 同步
+          BUILD_RESULT: ${{ needs.sync.result }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash scripts/ci/notify-wecom.sh
