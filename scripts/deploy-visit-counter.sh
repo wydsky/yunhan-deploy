@@ -46,6 +46,10 @@ set -a
 . ./.env
 set +a
 
+# 注意：compose 文件所有服务都引用 ${IMAGE_TAG:?}，任何 docker compose 子命令都必须带 IMAGE_TAG；
+# 本脚本只操作 visit-counter，这里给占位值满足插值（与 global-apply.sh 一致）
+export IMAGE_TAG="${IMAGE_TAG:-check}"
+
 mkdir -p state
 # 与 deploy.sh / global-apply.sh 共用同一把锁，避免并发改 compose / 容器
 exec 9> "state/.deploy.lock"
