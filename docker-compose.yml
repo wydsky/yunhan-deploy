@@ -10,7 +10,8 @@
 #      yunhan-spar   -> spar.yunhanxx.com  127.0.0.1:10082  (spar-api + spar-web)
 #  - 共享基础设施：
 #      postgres 17   -> yunhan_admin / yunhan_spar 两个库（首次初始化由 initdb 导入）
-#      redis 7       -> admin 用 db 0，spar 用 db 1
+#      redis 7       -> admin 用 db 0，spar 用 db 1，官网访问量计数用 db 2
+#      visit-counter -> 官网访问量计数（Go 单二进制，仅内网访问，由 yunhan-web 站点 /api/visit 反代）
 #
 #  单应用部署：
 #    deploy.sh 只对目标应用执行 `docker compose up -d <services>`，
@@ -138,6 +139,39 @@ services:
       timeout: 5s
       retries: 10
       start_period: 10s
+    logging: *default-logging
+
+  # ===========================================================================
+  # visit-counter —— 官网访问量计数（供 www.yunhanxx.com 页脚显示「本站累计访问」）
+  # ---------------------------------------------------------------------------
+  #  - 复用共享 Redis 的 db 2（admin=0 / spar=1），键 yh:visit:site，AOF 持久化随 Redis 备份
+  #  - 仅绑定 127.0.0.1:${VISIT_COUNTER_PORT:-10083}，对外经宿主机 nginx 的 /api/visit 反代
+  #  - 镜像由 Deploy visit-counter workflow 单独构建；VISIT_COUNTER_TAG 不参与应用 deploy.sh
+  #    的 IMAGE_TAG 传参，所以这里必须给默认值，避免其它应用 docker compose 调用时插值报错
+  # ===========================================================================
+  visit-counter:
+    image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-visit-counter:${VISIT_COUNTER_TAG:-bootstrap}
+    container_name: yunhan-visit-counter
+    restart: unless-stopped
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?未设置 REDIS_PASSWORD（在 .env 填写，建议 openssl rand -hex 24）}
+      REDIS_DB: ${VISIT_REDIS_DB:-2}
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "127.0.0.1:${VISIT_COUNTER_PORT:-10083}:8080"
+    networks:
+      - yunhan-net
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
     logging: *default-logging
 
   # ===========================================================================

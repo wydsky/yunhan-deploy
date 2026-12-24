@@ -1,0 +1,114 @@
+name: Deploy visit-counter
+
+# 官网访问量计数服务 visit-counter（源码在部署仓库 visit-counter/，Go 单二进制）
+# 触发方式：仅手动触发（GitHub → Actions → 本 workflow → Run workflow）
+# 首次上线顺序（务必先做第 1 步，否则服务器上还没有 compose 服务与部署脚本）：
+#   1) 先运行 Deploy Global Config（同步 docker-compose.yml / nginx/conf.d/yunhan-web.conf / scripts/）
+#   2) 再运行本 workflow（构建推送 yunhan-visit-counter:<commit> → 服务器 pull + up + healthz 自检）
+# 镜像：ccr.ccs.tencentyun.com/yunhan/yunhan-visit-counter:<部署仓库 commit SHA 12位>
+# 注意：TCR 里需先有 yunhan-visit-counter 仓库（或开启推送自动创建）
+# 需 GitHub Secrets：TCR_USERNAME / TCR_PASSWORD / DEPLOY_SSH_KEY / DEPLOY_HOST / DEPLOY_PORT
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-visit-counter
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: 构建镜像
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: 检出部署仓库
+        uses: actions/checkout@v4
+
+      - name: 计算镜像 tag
+        id: meta
+        run: |
+          set -euo pipefail
+          TAG="$(git rev-parse --short=12 HEAD)"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "构建镜像：ccr.ccs.tencentyun.com/yunhan/yunhan-visit-counter:${TAG}"
+
+      - name: 登录腾讯云 TCR（ccr.ccs.tencentyun.com）
+        env:
+          TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
+          TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [ -n "${TCR_USERNAME}" ] || { echo "缺少 secret: TCR_USERNAME" >&2; exit 1; }
+          [ -n "${TCR_PASSWORD}" ] || { echo "缺少 secret: TCR_PASSWORD" >&2; exit 1; }
+          printf '%s' "${TCR_PASSWORD}" | docker login ccr.ccs.tencentyun.com -u "${TCR_USERNAME}" --password-stdin
+
+      - name: 构建并推送镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: ./visit-counter
+          file: ./visit-counter/Dockerfile
+          push: true
+          tags: ccr.ccs.tencentyun.com/yunhan/yunhan-visit-counter:${{ steps.meta.outputs.tag }}
+          labels: |
+            org.opencontainers.image.revision=${{ steps.meta.outputs.tag }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+  deploy:
+    name: 部署到服务器
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    steps:
+      - name: 配置 SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          set -euo pipefail
+          [ -n "${SSH_PRIVATE_KEY}" ] || { echo "缺少 secret: DEPLOY_SSH_KEY" >&2; exit 1; }
+          [ -n "${SSH_HOST}" ] || { echo "缺少 secret: DEPLOY_HOST" >&2; exit 1; }
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "${SSH_PRIVATE_KEY}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "${SSH_PORT:-22}" -H "${SSH_HOST}" >> ~/.ssh/known_hosts
+
+      - name: 执行部署脚本（pull + up + healthz 自检，失败自动回滚）
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+            "cd /opt/yunhan-deploy && [ -f scripts/deploy-visit-counter.sh ] || { echo '服务器缺少 scripts/deploy-visit-counter.sh，请先运行 Deploy Global Config' >&2; exit 1; }; bash scripts/deploy-visit-counter.sh ${TAG}"
+
+  notify:
+    name: 推送构建结果（企业微信）
+    needs: [build, deploy]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 检出部署仓库
+        uses: actions/checkout@v4
+
+      - name: 推送构建/部署结果（成功失败都推）
+        continue-on-error: true
+        env:
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+          SCENE: 构建部署
+          TARGET: visit-counter
+          BUILD_RESULT: ${{ needs.build.result }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+          TAG: ${{ needs.build.outputs.tag }}
+          REF: ${{ github.ref_name }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash scripts/ci/notify-wecom.sh
