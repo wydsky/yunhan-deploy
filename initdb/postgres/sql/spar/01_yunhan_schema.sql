@@ -2317,7 +2317,7 @@ insert into sys_platform_role values
 (3, '平台财务',   'platform_finance', 3, '0', '0', 'admin', now(), '', null, '租户查看与套餐账期');
 
 insert into sys_platform_user (platform_user_id, user_name, nick_name, password, email, phonenumber, sex, avatar, status, del_flag, login_ip, login_date, pwd_update_date, create_by, create_time, update_by, update_time, remark) values
-(1, 'admin', '平台管理员', '$2a$10$7JB720yubVSZvUI0rEqK/.VqGOZTH.ulu33dHOiBE8ByOhJIrdAu2', 'ops@yunhan.local', '', '2', '', '0', '0', '', null, null, 'admin', now(), '', null, '内置平台管理员，不可删除');
+(1, 'sys_admin', '平台管理员', '$2a$10$7JB720yubVSZvUI0rEqK/.VqGOZTH.ulu33dHOiBE8ByOhJIrdAu2', 'ops@yunhan.local', '', '2', '', '0', '0', '', null, null, 'admin', now(), '', null, '内置平台管理员，不可删除');
 
 insert into sys_platform_user_role values (1, 1);
 
