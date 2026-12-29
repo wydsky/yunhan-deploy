@@ -28,6 +28,26 @@ x-logging: &default-logging
     max-size: "10m"
     max-file: "3"
 
+# 资源上限（按「同一台 4C4G 上跑 10 个左右演示应用」规划）：
+#  - 这里只是单个容器的硬顶，防止某个应用内存泄漏/异常流量把整机拖进 OOM；
+#    演示系统空载常驻远低于上限（API 约 40~90MB、前端 8~15MB），不用按上限相加做容量计算
+#  - 可在 .env 覆盖：API_MEM_LIMIT / WEB_MEM_LIMIT / POSTGRES_MEM_LIMIT / REDIS_MEM_LIMIT
+#  - 新增应用：后端 API 用 `<<: *res-api`，前端 Nginx / 静态站用 `<<: *res-web`，
+#    上传卷初始化一次性容器用 `<<: *res-init`
+x-resources:
+  api: &res-api
+    mem_limit: ${API_MEM_LIMIT:-384m}
+    cpus: 0.75
+    pids_limit: 256
+  web: &res-web
+    mem_limit: ${WEB_MEM_LIMIT:-64m}
+    cpus: 0.25
+    pids_limit: 128
+  init: &res-init
+    mem_limit: 32m
+    cpus: 0.1
+    pids_limit: 64
+
 networks:
   yunhan-net:
     name: yunhan-net
@@ -52,6 +72,7 @@ services:
   yunhan-web:
     image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-web:${IMAGE_TAG:?IMAGE_TAG 未设置（deploy.sh 会传入）}
     container_name: yunhan-web
+    <<: *res-web
     restart: unless-stopped
     ports:
       - "127.0.0.1:${WEB_PORT:-10080}:80"
@@ -72,7 +93,7 @@ services:
   #   3) 创建空库 ${ORDERLY_DB_NAME}（表结构与种子由 orderly 启动时自动迁移生成）
   # 数据卷已有数据时不会重复执行；后续变更请用迁移/手工 SQL，不要依赖本脚本。
   #
-  # 内存限制：4G 机器上给 PG 约 250~400MB，避免和两个 Rust 后端抢内存。
+  # 内存上限 768MB（10 个演示应用共用一套 PG，shared_buffers=64MB，实际约 150~250MB）
   # ===========================================================================
   postgres:
     # 基础镜像同样从 TCR 拉取（不用 docker.io：国内服务器直连 Docker Hub 会超时）
@@ -80,15 +101,19 @@ services:
     # （把 docker.io/library/<name>:<tag> 同步到 ${IMAGE_REGISTRY}/<name>:<tag>）
     image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/postgres:17-alpine
     container_name: yunhan-postgres
+    # 10 个演示应用共用一套 PG：shared_buffers 压到 64MB、work_mem 2MB，实际 ~150~250MB
+    mem_limit: ${POSTGRES_MEM_LIMIT:-768m}
+    cpus: 1.5
+    pids_limit: 400
     restart: unless-stopped
     command:
       - postgres
       - -c
-      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-128MB}
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-64MB}
       - -c
-      - max_connections=${POSTGRES_MAX_CONNECTIONS:-100}
+      - max_connections=${POSTGRES_MAX_CONNECTIONS:-120}
       - -c
-      - work_mem=4MB
+      - work_mem=2MB
     environment:
       POSTGRES_DB: ${ADMIN_DB_NAME:-yunhan_admin}
       POSTGRES_USER: ${POSTGRES_USER:-yunhan}
@@ -115,12 +140,16 @@ services:
   # ===========================================================================
   # redis —— 共享 Redis 7（验证码 / 令牌黑名单 / 限流）
   #   admin 使用 db 0，spar 使用 db 1，官网访问计数用 db 2，orderly 使用 db 3；各应用 key_prefix 也不同
-  #   maxmemory 默认 128mb，策略保持默认 noeviction：宁可写入报错，也不静默
-  #   驱逐令牌黑名单/验证码数据
+  #   maxmemory 默认 64mb（演示场景足够），策略保持默认 noeviction：宁可写入报错，也不静默
+  #   驱逐令牌黑名单/验证码数据；容器硬顶 256m，给 AOF 重写 fork 留余量
   # ===========================================================================
   redis:
     image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/redis:7-alpine
     container_name: yunhan-redis
+    # maxmemory 默认 64mb；留 256m 上限给 AOF 重写 fork 的写时复制余量
+    mem_limit: ${REDIS_MEM_LIMIT:-256m}
+    cpus: 0.5
+    pids_limit: 128
     restart: unless-stopped
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?未设置 REDIS_PASSWORD（在 .env 填写，建议 openssl rand -hex 24）}
@@ -132,7 +161,7 @@ services:
       - --appendonly
       - "yes"
       - --maxmemory
-      - ${REDIS_MAXMEMORY:-128mb}
+      - ${REDIS_MAXMEMORY:-64mb}
     volumes:
       - redis-data:/data
     ports:
@@ -158,6 +187,9 @@ services:
   visit-counter:
     image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-visit-counter:${VISIT_COUNTER_TAG:-bootstrap}
     container_name: yunhan-visit-counter
+    mem_limit: 48m
+    cpus: 0.2
+    pids_limit: 64
     restart: unless-stopped
     environment:
       REDIS_HOST: redis
@@ -191,6 +223,7 @@ services:
   admin-upload-init:
     image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/alpine:3.20
     container_name: yunhan-admin-upload-init
+    <<: *res-init
     user: "0:0"
     restart: "no"
     command:
@@ -205,6 +238,7 @@ services:
   admin-api:
     image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-admin-api:${IMAGE_TAG:?IMAGE_TAG 未设置（deploy.sh 会传入）}
     container_name: yunhan-admin-api
+    <<: *res-api
     restart: unless-stopped
     environment:
       SERVER_HOST: 0.0.0.0
@@ -245,6 +279,7 @@ services:
   admin-web:
     image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-admin-web:${IMAGE_TAG:?IMAGE_TAG 未设置（deploy.sh 会传入）}
     container_name: yunhan-admin-web
+    <<: *res-web
     restart: unless-stopped
     environment:
       # 容器内 nginx 模板（/etc/nginx/templates/default.conf.template）据此反代 /api/
@@ -281,6 +316,7 @@ services:
   spar-upload-init:
     image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/alpine:3.20
     container_name: yunhan-spar-upload-init
+    <<: *res-init
     user: "0:0"
     restart: "no"
     command:
@@ -295,6 +331,7 @@ services:
   spar-api:
     image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-spar-api:${IMAGE_TAG:?IMAGE_TAG 未设置（deploy.sh 会传入）}
     container_name: yunhan-spar-api
+    <<: *res-api
     restart: unless-stopped
     environment:
       SERVER_HOST: 0.0.0.0
@@ -346,6 +383,7 @@ services:
   spar-web:
     image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-spar-web:${IMAGE_TAG:?IMAGE_TAG 未设置（deploy.sh 会传入）}
     container_name: yunhan-spar-web
+    <<: *res-web
     restart: unless-stopped
     environment:
       BACKEND_UPSTREAM: spar-api:8080
@@ -387,6 +425,7 @@ services:
   orderly-upload-init:
     image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/alpine:3.20
     container_name: yunhan-orderly-upload-init
+    <<: *res-init
     user: "0:0"
     restart: "no"
     command:
@@ -401,6 +440,7 @@ services:
   orderly-api:
     image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-orderly-api:${IMAGE_TAG:?IMAGE_TAG 未设置（deploy.sh 会传入）}
     container_name: yunhan-orderly-api
+    <<: *res-api
     restart: unless-stopped
     environment:
       SERVER_HOST: 0.0.0.0
@@ -442,6 +482,7 @@ services:
   orderly-web:
     image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-orderly-web:${IMAGE_TAG:?IMAGE_TAG 未设置（deploy.sh 会传入）}
     container_name: yunhan-orderly-web
+    <<: *res-web
     restart: unless-stopped
     environment:
       # 容器内 nginx 模板（/etc/nginx/templates/default.conf.template）据此反代 /api/

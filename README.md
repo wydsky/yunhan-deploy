@@ -146,6 +146,7 @@
 │   ├── global-recover.sh          # 全局配置失败恢复：从 state/global-prev 还原 nginx/scripts/compose/apps.conf 并 reload
 │   ├── ensure-pg-db.sh            # 幂等确保共享 PG 中存在指定空库（orderly 等新应用首次上线前调用）
 │   ├── deploy-visit-counter.sh    # visit-counter 部署（pull + up + healthz 自检，失败自动回滚）
+│   ├── resource-report.sh         # 资源水位巡检（只读）：宿主机内存/swap + 每容器占用/上限 + 容器状态
 │   ├── backup.sh                  # 全局备份（Backup workflow 调用）：PostgreSQL / Redis / 上传卷 / .env + 过期清理
 │   ├── lib.sh                     # 公共函数：apps.conf 解析 / 健康检查 / HTTPS 检查
 │   ├── secret-scan.sh             # 敏感信息门禁（工作区 / --history 全历史）
@@ -489,12 +490,13 @@ ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP> 'id; docker ps >/dev/null && ec
 新增应用**不需要改 `scripts/deploy.sh`、`scripts/setup-ssl.sh`、`scripts/rollback.sh`、`rollback.yml`**：
 `deploy.sh` 与 `setup-ssl.sh` 都从 **`apps.conf`**（应用注册表）读取配置，`rollback.yml` 的 `app` 是自由输入（按应用名调用）。
 
-新增一个项目（示例 `yunhan-orderly` / `orderly.yunhanxx.com` / 端口 10084；`yunhan-orderly` 已按此接入）需要动 5 个地方：
+新增一个项目（示例 `yunhan-orderly` / `orderly.yunhanxx.com` / 端口 10084；`yunhan-orderly` 已按此接入；
+后续新应用端口从 10085 起、Redis 逻辑库从 db4 起顺延）需要动 5 个地方：
 
 | # | 文件 | 做什么 |
 |---|---|---|
 | 1 | `apps.conf` | 追加一行：`yunhan-orderly\|orderly-api orderly-web\|orderly.yunhanxx.com\|ORDERLY_WEB_PORT\|10084\|/api/health` |
-| 2 | `docker-compose.yml` | 新增 service（端口只绑 `127.0.0.1`；双容器参考 `admin-api`/`admin-web`） |
+| 2 | `docker-compose.yml` | 新增 service（端口只绑 `127.0.0.1`；双容器参考 `admin-api`/`admin-web`；必须引用 `x-resources` 锚点 `<<: *res-api` / `*res-web` / `*res-init` 限制单容器内存/CPU） |
 | 3 | `nginx/conf.d/<app>.conf` | 复制 `yunhan-admin.conf` 改域名 / 证书路径 / 反代端口（`sed` 一行生成） |
 | 4 | `.github/workflows/deploy-<app>.yml` | 复制 `deploy-admin.yml`（双镜像）或 `deploy.yml`（单镜像）改名（`sed` 一行生成） |
 | 5 | `.env.example` + 服务器 `.env` | 补端口变量（如 `ORDERLY_WEB_PORT=10084`）与新应用密钥变量 |
@@ -519,3 +521,5 @@ awk -F'|' '!/^#/ && NF {print $1, NF, ($4 ~ /^[A-Z_]+$/) ? "portvar-ok" : "bad-p
 ```
 
 服务器规划（4 核 4G 资源预算、端口表、数据库与备份、安全基线）见 [docs/服务器规划.md](docs/服务器规划.md)。
+资源分配按「一台 4C4G 跑约 10 个演示应用」规划：容器默认设内存/CPU 硬顶（API 384m、前端 64m、PG 768m、Redis 256m，`.env` 可用 `API_MEM_LIMIT` 等覆盖），
+部署后在服务器运行 `bash scripts/resource-report.sh` 查看实际水位。
