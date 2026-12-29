@@ -12,8 +12,8 @@
 #  可配置变量（写在服务器 /opt/yunhan-deploy/.env；不写则用默认值）：
 #    BACKUP_DIR=/var/backups/yunhan
 #    BACKUP_KEEP_DAYS=14
-#    BACKUP_PG_DBS="yunhan_admin yunhan_spar"                # 新增应用库名记得追加
-#    BACKUP_UPLOAD_VOLUMES="yunhan-admin-upload yunhan-spar-upload"
+#    BACKUP_PG_DBS="yunhan_admin yunhan_spar yunhan_orderly"                # 新增应用库名记得追加
+#    BACKUP_UPLOAD_VOLUMES="yunhan-admin-upload yunhan-spar-upload yunhan-orderly-upload"
 #  说明：
 #    - 备份只写服务器本机 /var/backups/yunhan；尚未接入异地/对象存储
 #    - 任一备份项失败，脚本返回非 0（Backup workflow 会报红）
@@ -45,10 +45,10 @@ set +a
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/yunhan}"
 BACKUP_KEEP_DAYS="${BACKUP_KEEP_DAYS:-14}"
 if [ -z "${BACKUP_PG_DBS:-}" ]; then
-  BACKUP_PG_DBS="${ADMIN_DB_NAME:-yunhan_admin} ${SPAR_DB_NAME:-yunhan_spar}"
+  BACKUP_PG_DBS="${ADMIN_DB_NAME:-yunhan_admin} ${SPAR_DB_NAME:-yunhan_spar} ${ORDERLY_DB_NAME:-yunhan_orderly}"
 fi
 if [ -z "${BACKUP_UPLOAD_VOLUMES:-}" ]; then
-  BACKUP_UPLOAD_VOLUMES="yunhan-admin-upload yunhan-spar-upload"
+  BACKUP_UPLOAD_VOLUMES="yunhan-admin-upload yunhan-spar-upload yunhan-orderly-upload"
 fi
 case "$BACKUP_KEEP_DAYS" in
   ''|*[!0-9]*)

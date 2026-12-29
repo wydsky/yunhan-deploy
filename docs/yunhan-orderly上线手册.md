@@ -1,0 +1,147 @@
+# yunhan-orderly（订单管家）上线手册
+
+> 适用场景：服务器已按 [docs/首次上线操作手册.md](./首次上线操作手册.md) 上线过 `www / admin / spar`，
+> 现在通过本仓库把 **yunhan-orderly**（Gitee `yunhaninfo/yunhan-orderly`）接入并上线。
+> 所有服务器变更都走 GitHub Actions；服务器上唯一允许的手工改动仍是 `/opt/yunhan-deploy/.env`。
+>
+> 约定：
+> - `本地` = 你的 Windows 电脑 Git Bash，仓库 `D:\AIWorkSpace\projects\yunhan-deploy`
+> - `服务器 · deploy` = `ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP>`
+> - `服务器 · root` = 仅签新域名证书时用一次
+
+## 接入清单（本仓库已配置好的内容）
+
+| 位置 | 内容 |
+|---|---|
+| `apps.conf` | `yunhan-orderly\|orderly-api orderly-web\|orderly.yunhanxx.com\|ORDERLY_WEB_PORT\|10084\|/api/health` |
+| `docker-compose.yml` | `orderly-upload-init` + `orderly-api` + `orderly-web`；共享 `postgres` / `redis`（db 3）；`ORDERLY_DB_NAME=yunhan_orderly` |
+| `nginx/conf.d/yunhan-orderly.conf` | `orderly.yunhanxx.com` 80→443、TLS、反代 `127.0.0.1:10084` |
+| `.github/workflows/deploy-orderly.yml` | 构建 `yunhan-orderly-api` / `yunhan-orderly-web` 推送 TCR → 部署前幂等建空库 → `deploy.sh` → `selfcheck.sh` → 失败自动回滚 → 企业微信通知 |
+| `.env.example` | `ORDERLY_WEB_PORT=10084`、`ORDERLY_DB_NAME=yunhan_orderly`、`ORDERLY_JWT_SECRET` 等；备份默认清单含 `yunhan_orderly` 与 `yunhan-orderly-upload` |
+| `scripts/ensure-pg-db.sh` | 幂等创建空库（只建库，不建表），供 workflow 首次部署调用 |
+| `initdb/postgres/01-init-databases.sh` | 未来全新安装时会自动创建 `yunhan_orderly` 空库 |
+| `scripts/backup.sh` | 未在 `.env` 显式设置 `BACKUP_*` 时，默认备份范围包含 orderly 的库与上传卷 |
+
+**数据库设计与 admin / spar 不同**：`initdb` 不再放 orderly 的 SQL 快照。`orderly-api`
+在容器启动时以 `YUNHAN_DATABASE__AUTO_MIGRATE=true` 自动执行自带的版本化迁移
+（`sea-orm-migration`，版本记录在 `seaql_migrations`）：
+
+- 空库：建表（01~06 的幂等版）+ 种子（默认租户 `default`、账号 `admin` / `demo`、平台账号 `sys_admin`、菜单/字典/套餐等）+ 后续增量迁移；
+- 存量库：只执行尚未应用的增量迁移；种子迁移检测到 `sys_tenant` 非空会跳过，不覆盖已有数据；
+- 迁移失败会阻止进程启动 → 健康检查失败 → 部署自动回滚上一版本。
+
+## 前置检查（本地 · 浏览器）
+
+1. TCR 命名空间 `yunhan` 下确认已存在仓库 `yunhan-orderly-api`、`yunhan-orderly-web`
+   （腾讯云 TCR 个人版**不会自动建仓库**；不存在的话新建，设为公开或保持已有拉取凭据方式即可）。
+2. Gitee 仓库 `yunhaninfo/yunhan-orderly` 可被 Actions 的 `GITEE_USER` / `GITEE_TOKEN` 读取（与 admin/spar 同一账号，通常无需改）。
+3. DNS 添加 A 记录：`orderly` → `<服务器IP>`，等待解析生效（本地 `nslookup orderly.yunhanxx.com`）。
+
+## 第 1 步：补服务器 `.env`（服务器 · deploy）
+
+```bash
+cd /opt/yunhan-deploy
+grep -q '^ORDERLY_WEB_PORT=' .env || echo 'ORDERLY_WEB_PORT=10084' >> .env
+grep -q '^ORDERLY_DB_NAME=' .env || echo 'ORDERLY_DB_NAME=yunhan_orderly' >> .env
+grep -q '^ORDERLY_JWT_SECRET=' .env || echo "ORDERLY_JWT_SECRET=$(openssl rand -hex 32)" >> .env
+grep -q '^ORDERLY_JWT_EXPIRE_MINUTES=' .env || echo 'ORDERLY_JWT_EXPIRE_MINUTES=720' >> .env
+grep -q '^ORDERLY_CAPTCHA_ENABLED=' .env || echo 'ORDERLY_CAPTCHA_ENABLED=true' >> .env
+grep -q '^ORDERLY_CORS_ALLOWED_ORIGINS=' .env || echo 'ORDERLY_CORS_ALLOWED_ORIGINS=https://orderly.yunhanxx.com' >> .env
+grep -q '^ORDERLY_RUST_LOG=' .env || echo 'ORDERLY_RUST_LOG=info' >> .env
+grep '^ORDERLY_' .env
+```
+
+- `ORDERLY_JWT_SECRET` 必填：为空时 `docker compose` 会在 `Deploy Global Config` 的语法校验阶段报错退出。
+- 备份变量：若你的 `.env` 曾经显式写过 `BACKUP_PG_DBS` / `BACKUP_UPLOAD_VOLUMES`，
+  需把 `yunhan_orderly` 与 `yunhan-orderly-upload` 追加进去（`grep -E '^BACKUP_' .env` 确认）；
+  没写过则使用 `scripts/backup.sh` 的默认值，已包含 orderly。
+- 若服务器之前把 `ENFORCE_INITIAL_PASSWORD_CHANGE` 改回了 `true`，**首次部署前先临时改成 `false`**
+  （原因见下方「首次启动的口令校验」），否则 orderly-api 检测到 `admin/admin123` 未改会拒绝启动。
+
+## 第 2 步：推送本仓库并跑 `Deploy Global Config`
+
+本地提交推送后（本仓库 `main` 分支）：
+
+到 GitHub → **Actions** → **Deploy Global Config** → **Run workflow**（分支 `main`）。
+它会同步 `apps.conf`、`docker-compose.yml`、`nginx/conf.d/yunhan-orderly.conf`、
+`scripts/ensure-pg-db.sh`、`initdb/` 等全局文件，校验 compose 语法并 reload nginx；
+`yunhan-orderly` 尚未部署过会显示 `[SKIP]` 自检，属正常。
+
+## 第 3 步：签发证书并挂上 nginx（服务器 · root，仅一次）
+
+```bash
+cd /opt/yunhan-deploy
+./scripts/setup-ssl.sh orderly.yunhanxx.com
+```
+
+预期最后输出 `==> 完成：orderly.yunhanxx.com`。它会把
+`/etc/nginx/conf.d/yunhan-orderly.conf` 建为指向本仓库配置的符号链接。
+
+## 第 4 步：部署 `Deploy yunhan-orderly`（Actions 手动触发）
+
+GitHub → **Actions** → **Deploy yunhan-orderly** → **Run workflow**：
+
+- `ref`：orderly 源码分支（默认 `dev`；orderly 的活跃分支是 `dev`，上线稳定版本可填 `main` / `test` 或具体 commit）。
+- 流程：
+  1. 构建 `yunhan-orderly-api`、`yunhan-orderly-web` 并推送到 TCR（tag = 源码 commit 前 12 位）；
+  2. `确保数据库存在`：调 `scripts/ensure-pg-db.sh "${ORDERLY_DB_NAME:-yunhan_orderly}"`（库不存在则创建空库）；
+  3. `deploy.sh yunhan-orderly <tag>`：pull → `up -d orderly-api orderly-web` → 直连健康检查 → nginx reload → HTTPS 自检；
+     `orderly-api` 第一次启动会自动跑迁移建表 + 种子，健康检查轮询 60s（首次建表/种子可能需要几秒）；
+  4. `selfcheck.sh` 复核；任一步失败自动回滚（首次部署失败会停掉容器）；
+  5. 结果推送企业微信。
+
+> 首次部署如果 `ensure-pg-db.sh` 报「服务器缺少该脚本」：说明第 2 步 `Deploy Global Config` 没跑或失败，回去跑完再重试。
+> 如果报 `CREATE DATABASE` 权限拒绝等：确认部署用户为 `deploy`，且 `yunhan-postgres` 在运行。
+
+## 第 5 步：首次登录 → 改密 → 恢复口令校验（重要）
+
+初始账号（种子数据，默认口令 `admin123`，本仓库为 Public，属公开信息）：
+
+| 入口 | 账号 | 说明 |
+|---|---|---|
+| 租户端 https://orderly.yunhanxx.com | `admin` / `admin123` | 租户编码 `default`；另有 `demo` 演示账号（同口令） |
+| 平台端 https://orderly.yunhanxx.com/platform/login | `sys_admin` / `admin123` | 平台运营账号 |
+
+**部署成功后立刻做**（不要等）：
+
+1. 登录改掉 `admin`、`demo`、`sys_admin` 的口令（或禁用 `demo`）。
+2. 以 `deploy` 编辑 `/opt/yunhan-deploy/.env`：把 `ENFORCE_INITIAL_PASSWORD_CHANGE` 改回 `true`（或删掉该行，默认即 true）。
+3. 回到 Actions 重新 Run **Deploy yunhan-orderly**。能部署成功说明改密已生效；
+   若日志出现「超级管理员仍在使用初始化脚本中的默认口令…拒绝启动」，说明改密未生效，回到第 1 步重做。
+
+## 第 6 步：验证
+
+```bash
+# 服务器 · deploy
+docker ps --format '{{.Names}}\t{{.Status}}' | grep -E 'orderly|postgres|redis'
+docker logs --tail 50 yunhan-orderly-api        # 应能看到迁移执行/完成日志
+curl -fsS http://127.0.0.1:10084/api/health     # 经 web 反代到 backend /health，应返回 2xx JSON
+curl -fsS https://orderly.yunhanxx.com/api/health
+
+# 数据库确认（迁移版本与表）
+docker exec yunhan-postgres psql -U yunhan -d yunhan_orderly -c 'select version, description from seaql_migrations order by version;'
+```
+
+页面验证：打开 https://orderly.yunhanxx.com → 登录（租户 `default`）→ 报价/订单等菜单可见。
+
+## 回滚与后续升级
+
+- 回滚：Actions → **Rollback** → `app` 填 `yunhan-orderly`，`tag` 留空 = 回上一版本。
+  注意**数据库不回滚**：迁移均为向前兼容设计，回滚镜像前请先确认旧版本兼容当前表结构；
+  若本次发布包含破坏性变更，需先按 `Backup` 的备份恢复 `yunhan_orderly` 库。
+- 后续有序升级：只需在 orderly 仓库合并代码后重新 Run **Deploy yunhan-orderly**；
+  新增迁移会在容器启动时自动执行（`YUNHAN_DATABASE__AUTO_MIGRATE=true`），无需再手工导 SQL。
+- 若需在发布前单独跑迁移（可选，排障用）：
+  `docker exec yunhan-orderly-api /app/yunhan-api migrate`（需先停/绕过口令校验场景请谨慎，正常走部署即可）。
+
+## 常见问题
+
+| 现象 | 原因 / 处理 |
+|---|---|
+| `Deploy yunhan-orderly` 在「确保数据库存在」报缺少脚本 | 先跑 `Deploy Global Config` 同步 `scripts/ensure-pg-db.sh` |
+| `Deploy Global Config` 校验 compose 报 `ORDERLY_JWT_SECRET missing` | 第 1 步没在服务器 `.env` 生成 `ORDERLY_JWT_SECRET`，补上后重跑 |
+| 部署成功但页面 502 | 等容器 healthy；看 `docker logs yunhan-orderly-api`（迁移失败 / 口令校验 / 数据库连不上） |
+| 日志报「超级管理员仍在使用初始化脚本中的默认口令」 | `.env` 的 `ENFORCE_INITIAL_PASSWORD_CHANGE` 不是 `false`（首次部署前）或已改密未生效（改密后） |
+| 日志报 `password authentication failed` / 找不到库 | 检查 `.env` 的 `ORDERLY_DB_NAME` 与 `ensure-pg-db.sh` 是否一致；库是否已创建 |
+| 4G 内存吃紧 | `docker stats --no-stream` 观察；orderly-api 常驻约 200~400MB，必要时按规划升配到 8G |
+| 登录时提示租户不存在 / 需要租户编码 | 默认租户编码为 `default`（种子数据）；`resolve_mode=auto` 时未绑定域名的租户需手动输入 |

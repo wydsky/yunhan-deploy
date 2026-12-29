@@ -6,7 +6,7 @@
 #        （日常由 GitHub Actions 调用，不需要人登录服务器执行）
 #  不传 tag 时使用 .env 中的 IMAGE_TAG
 #
-#  支持的应用（apps.conf）：yunhan-web / yunhan-admin / yunhan-spar / 以后新注册的应用
+#  支持的应用（apps.conf）：yunhan-web / yunhan-admin / yunhan-spar / yunhan-orderly / 以后新注册的应用
 #
 #  权限模型（见 scripts/bootstrap.sh）：
 #    - deploy 在 docker 组：可执行 docker compose pull / up / logs / login

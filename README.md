@@ -53,22 +53,26 @@
 | yunhan-web | `yunhaninfo/yunhan-web` | https://www.yunhanxx.com | 127.0.0.1:10080 | `yunhan-web` | — |
 | yunhan-admin | `yunhaninfo/yunhan-admin` | https://admin.yunhanxx.com | 127.0.0.1:10081 | `admin-api` + `admin-web` | `yunhan_admin` |
 | yunhan-spar | `yunhaninfo/yunhan-spar` | https://spar.yunhanxx.com | 127.0.0.1:10082 | `spar-api` + `spar-web` | `yunhan_spar` |
+| yunhan-orderly | `yunhaninfo/yunhan-orderly` | https://orderly.yunhanxx.com | 127.0.0.1:10084 | `orderly-api` + `orderly-web` | `yunhan_orderly` |
+
+> 另有 `visit-counter`（Go 单二进制，127.0.0.1:10083，被 `yunhan-web` 站点 `/api/visit` 反代）提供官网访问量计数，见 `visit-counter/` 与 `Deploy visit-counter` workflow。
 
 共享基础设施（同一台 4C4G 服务器）：
 
-- **PostgreSQL 17**：`127.0.0.1:15432`，一实例两库（`yunhan_admin` / `yunhan_spar`）
-- **Redis 7**：`127.0.0.1:16379`，admin 用 db 0、spar 用 db 1
+- **PostgreSQL 17**：`127.0.0.1:15432`，一实例三库（`yunhan_admin` / `yunhan_spar` / `yunhan_orderly`；orderly 的表结构与种子由服务启动时自动迁移）
+- **Redis 7**：`127.0.0.1:16379`，admin 用 db 0、spar 用 db 1、官网访问计数用 db 2、orderly 用 db 3
 
 ```
 公网 80/443 ──▶ 宿主机 nginx（TLS 终结、HSTS、ACME、301）
-                    ├─ www.yunhanxx.com   → 127.0.0.1:10080  yunhan-web（静态）
-                    ├─ admin.yunhanxx.com → 127.0.0.1:10081  admin-web(Nginx) ─/api/→ admin-api:8080
-                    └─ spar.yunhanxx.com  → 127.0.0.1:10082  spar-web(Nginx)  ─/api/→ spar-api:8080
-                                                                      │
-                                          yunhan-net（容器内网） ◀────┴── postgres / redis
+                    ├─ www.yunhanxx.com     → 127.0.0.1:10080  yunhan-web（静态）
+                    ├─ admin.yunhanxx.com   → 127.0.0.1:10081  admin-web(Nginx)   ─/api/→ admin-api:8080
+                    ├─ spar.yunhanxx.com    → 127.0.0.1:10082  spar-web(Nginx)    ─/api/→ spar-api:8080
+                    └─ orderly.yunhanxx.com → 127.0.0.1:10084  orderly-web(Nginx) ─/api/→ orderly-api:8080
+                                                                              │
+                                            yunhan-net（容器内网） ◀──────────┴── postgres / redis
 ```
 
-> admin / spar 的镜像直接复用各自源码仓库里的 `deploy/Dockerfile.backend` 与
+> admin / spar / orderly 的镜像直接复用各自源码仓库里的 `deploy/Dockerfile.backend` 与
 > `deploy/Dockerfile.frontend`（不在本仓库复制一份，避免与源码漂移），
 > 每个应用构建两个镜像：`<app>-api`（Rust 静态二进制）与 `<app>-web`（Nginx + 前端产物）。
 
@@ -103,6 +107,8 @@
 │   ├── deploy.yml                 # yunhan-web：构建镜像 → 推送 → SSH 调服务器 deploy.sh/selfcheck.sh（不 rsync 仓库）
 │   ├── deploy-admin.yml           # yunhan-admin：构建 api + web 两个镜像并部署
 │   ├── deploy-spar.yml            # yunhan-spar：构建 api + web 两个镜像并部署
+│   ├── deploy-orderly.yml         # yunhan-orderly：构建 api + web 两个镜像并部署（部署前幂等建空库）
+│   ├── deploy-visit-counter.yml   # visit-counter：构建 Go 计数服务并部署
 │   ├── backup.yml                 # 定时（每天北京时间 03:30）/ 手动触发服务器全局备份（scripts/backup.sh）
 │   ├── sync-base.yml              # 手动：把官方基础镜像（postgres / redis / alpine）同步到 TCR（服务器只从 TCR 拉镜像）
 │   └── rollback.yml               # 手动 dispatch：回滚某个应用到上一版本或指定 tag
@@ -115,7 +121,7 @@
 │       ├── Dockerfile             # 静态站镜像（nginx:1.29-alpine）
 │       └── nginx.conf             # 容器内 nginx（静态托管）
 ├── initdb/postgres/
-│   ├── 01-init-databases.sh       # 首次初始化：导入两套 schema 到两个库
+│   ├── 01-init-databases.sh       # 首次初始化：导入 admin / spar 两套 schema，并创建 orderly 空库
 │   └── sql/
 │       ├── admin/01_yunhan_schema.sql   # 摘自 yunhan-admin 仓库（PG 版快照）
 │       └── spar/01_yunhan_schema.sql    # 摘自 yunhan-spar 仓库（PG 版快照）
@@ -124,8 +130,10 @@
 │   │   ├── 00-default.conf        # 80 兜底：仅 ACME 校验，其余 404
 │   │   ├── yunhan-web.conf        # www.yunhanxx.com
 │   │   ├── yunhan-admin.conf      # admin.yunhanxx.com
-│   │   └── yunhan-spar.conf       # spar.yunhanxx.com
+│   │   ├── yunhan-spar.conf       # spar.yunhanxx.com
+│   │   └── yunhan-orderly.conf    # orderly.yunhanxx.com
 │   └── snippets/ssl-params.conf   # 通用 TLS 参数
+├── visit-counter/                 # 官网访问量计数服务（Go 单二进制，复用共享 Redis db 2）
 ├── scripts/
 │   ├── bootstrap.sh               # 服务器一次性初始化（root）：软件/用户/目录/sudoers/ufw/swap
 │   ├── setup-ssl.sh               # 首次签 Let's Encrypt 证书 + 建立 nginx 符号链接（root）
@@ -136,6 +144,8 @@
 │   ├── selfcheck.sh               # 部署后只读自检：版本记录 / 容器 healthy / 直连健康 / 经 nginx 的 HTTPS 可达
 │   ├── global-apply.sh            # 全局配置应用与自检（Deploy Global 调用）：compose 语法 / nginx -t+reload / 已部署应用逐个 selfcheck
 │   ├── global-recover.sh          # 全局配置失败恢复：从 state/global-prev 还原 nginx/scripts/compose/apps.conf 并 reload
+│   ├── ensure-pg-db.sh            # 幂等确保共享 PG 中存在指定空库（orderly 等新应用首次上线前调用）
+│   ├── deploy-visit-counter.sh    # visit-counter 部署（pull + up + healthz 自检，失败自动回滚）
 │   ├── backup.sh                  # 全局备份（Backup workflow 调用）：PostgreSQL / Redis / 上传卷 / .env + 过期清理
 │   ├── lib.sh                     # 公共函数：apps.conf 解析 / 健康检查 / HTTPS 检查
 │   ├── secret-scan.sh             # 敏感信息门禁（工作区 / --history 全历史）
@@ -149,7 +159,7 @@
 
 ## 部署原理
 
-### A. 应用部署（`Deploy yunhan-web` / `Deploy yunhan-admin` / `Deploy yunhan-spar`）
+### A. 应用部署（`Deploy yunhan-web` / `Deploy yunhan-admin` / `Deploy yunhan-spar` / `Deploy yunhan-orderly` / `Deploy visit-counter`）
 
 > 只做"构建镜像 + 切换该应用容器"，**不再 rsync 任何仓库文件**；全局文件由 `Deploy Global Config` 单独维护。
 
@@ -176,11 +186,11 @@
 
 - `.github/workflows/backup.yml` 定时（cron `30 19 * * *` UTC）或手动触发，SSH 以 `deploy` 执行 `scripts/backup.sh`
 - 备份内容：PostgreSQL 各库 `pg_dump -Fc`、Redis 快照、上传数据卷 tar.gz、`.env`（600）；默认保留 14 天（`BACKUP_KEEP_DAYS`），写入 `/var/backups/yunhan`
-- 脚本可通过 `Deploy Global Config` 随 `scripts/` 一起更新；`BACKUP_PG_DBS` / `BACKUP_UPLOAD_VOLUMES` 在服务器 `.env` 按需追加（默认已含现有 2 库 2 卷）
+- 脚本可通过 `Deploy Global Config` 随 `scripts/` 一起更新；`BACKUP_PG_DBS` / `BACKUP_UPLOAD_VOLUMES` 在服务器 `.env` 按需追加（默认已含现有 3 库 3 卷）
 - 注意：GitHub 公共仓库 60 天无提交会被停用 schedule，需要时手动 Run 或保持仓库有提交
 
 > 源码版本（应用部署第 3 步的 tag）与镜像一一对应，回滚就是切回旧 tag，可复现。
-> 对 admin / spar：`<app>-api` 与 `<app>-web` 共用同一个 tag，始终是同一份源码构建的。
+> 对 admin / spar / orderly：`<app>-api` 与 `<app>-web` 共用同一个 tag，始终是同一份源码构建的。
 
 ---
 
@@ -193,8 +203,8 @@
 ### 0. 前置
 
 - 服务器：Ubuntu 22.04 / 24.04，公网 IP，当前可用 root（或 sudo 用户）SSH 登录
-- DNS：以下三条 A 记录都指向服务器 IP
-  - `www.yunhanxx.com`、`admin.yunhanxx.com`、`spar.yunhanxx.com`
+- DNS：以下四条 A 记录都指向服务器 IP
+  - `www.yunhanxx.com`、`admin.yunhanxx.com`、`spar.yunhanxx.com`、`orderly.yunhanxx.com`
 - 腾讯云安全组 / UFW 放行 22 / 80 / 443
 - GitHub 仓库：`https://github.com/wydsky/yunhan-deploy`
   - **建议设为 Public**（仓库不含任何密钥），这样下面服务器 `git clone` 可以直接匿名克隆
@@ -267,6 +277,7 @@ exit
 | `REDIS_PASSWORD` | Redis 口令（`openssl rand -hex 24`） |
 | `ADMIN_JWT_SECRET` | yunhan-admin 的 JWT 密钥（`openssl rand -hex 32`） |
 | `SPAR_JWT_SECRET` | yunhan-spar 的 JWT 密钥（`openssl rand -hex 32`，与 admin 不同） |
+| `ORDERLY_JWT_SECRET` | yunhan-orderly 的 JWT 密钥（`openssl rand -hex 32`，与其它应用不同） |
 | `ACME_EMAIL` | Let's Encrypt 通知邮箱（真实邮箱） |
 
 > `.env` 每行只写 `KEY=VALUE`，**不要写行尾注释**（Compose 会把 `# ...` 当成值的一部分）。
@@ -279,7 +290,7 @@ cd /opt/yunhan-deploy
 for k in POSTGRES_PASSWORD REDIS_PASSWORD; do
   sed -i "s|^$k=.*|$k=$(openssl rand -hex 24)|" .env
 done
-for k in ADMIN_JWT_SECRET SPAR_JWT_SECRET; do
+for k in ADMIN_JWT_SECRET SPAR_JWT_SECRET ORDERLY_JWT_SECRET; do
   sed -i "s|^$k=.*|$k=$(openssl rand -hex 32)|" .env
 done
 ```
@@ -291,6 +302,7 @@ cd /opt/yunhan-deploy
 sudo ./scripts/setup-ssl.sh www.yunhanxx.com
 sudo ./scripts/setup-ssl.sh admin.yunhanxx.com
 sudo ./scripts/setup-ssl.sh spar.yunhanxx.com
+sudo ./scripts/setup-ssl.sh orderly.yunhanxx.com
 ```
 
 每个域名会得到 `/etc/letsencrypt/live/<域名>/`，并把
@@ -324,7 +336,7 @@ ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP> \
   'id; docker ps >/dev/null && echo docker-ok; sudo -n /usr/sbin/nginx -t'
 ```
 
-然后到 Actions 页面依次运行（**先 `Sync Base Images`，再 `Deploy Global Config`，然后 admin → spar → web**；admin/spar 任何一个先跑都会把共享 postgres/redis 拉起来并完成首次建库）：
+然后到 Actions 页面依次运行（**先 `Sync Base Images`，再 `Deploy Global Config`，然后 admin → spar → orderly → web**；admin/spar 任何一个先跑都会把共享 postgres/redis 拉起来并完成首次建库）：
 
 | Workflow | 说明 |
 |---|---|
@@ -332,6 +344,7 @@ ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP> \
 | `Deploy Global Config` | 同步全局文件（nginx / scripts / compose / apps.conf / initdb）并校验 |
 | `Deploy yunhan-admin` | 构建 `yunhan-admin-api` + `yunhan-admin-web`，启动 `admin-api` / `admin-web` + 共享 `postgres` / `redis` |
 | `Deploy yunhan-spar` | 构建 `yunhan-spar-api` + `yunhan-spar-web`，启动 `spar-api` / `spar-web` |
+| `Deploy yunhan-orderly` | 构建 `yunhan-orderly-api` + `yunhan-orderly-web`，启动 `orderly-api` / `orderly-web`（启动时自动迁移建表） |
 | `Deploy yunhan-web` | 静态站 |
 
 > 镜像仓库为腾讯云 TCR（命名空间 `yunhan`）。服务器拉取前由 `deploy.sh` 用 `.env` 的
@@ -342,13 +355,15 @@ ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP> \
 - https://www.yunhanxx.com
 - https://admin.yunhanxx.com
 - https://spar.yunhanxx.com
+- https://orderly.yunhanxx.com
 
-> 首次部署前还必须在服务器 `.env` 临时设置 `ENFORCE_INITIAL_PASSWORD_CHANGE=false`（否则 admin-api / spar-api 检测到管理员仍是初始口令 `admin123` 会拒绝启动）；部署成功并登录改掉全部初始口令后，**务必改回 `true` 并重新部署 admin / spar**，可用它验证改密已生效。完整步骤见 `docs/首次上线操作手册.md` 8.2 / 8.7。
+> 首次部署前还必须在服务器 `.env` 临时设置 `ENFORCE_INITIAL_PASSWORD_CHANGE=false`（否则 admin-api / spar-api / orderly-api 检测到管理员仍是初始口令 `admin123` 会拒绝启动）；部署成功并登录改掉全部初始口令后，**务必改回 `true` 并重新部署对应应用**，可用它验证改密已生效。完整步骤见 `docs/首次上线操作手册.md` 8.2 / 8.7。
 
 **首次启动生成的初始账号（务必第一时间改密）：**
 
 - yunhan-admin：`admin / admin123`
 - yunhan-spar：租户端 `work_admin / admin123`（租户编码 `default`）；平台端 `admin / admin123`（`/platform/login`）
+- yunhan-orderly：租户端 `admin / admin123`（租户编码 `default`，另有内置演示账号 `demo`）；平台端 `sys_admin / admin123`（`/platform/login`）
 
 ### 7. 禁用 root 登录（确认上一步成功后执行一次）
 
@@ -379,7 +394,7 @@ ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP> 'id; docker ps >/dev/null && ec
 
 ### 镜像仓库（腾讯云 TCR）
 
-- 构建 job 推送到 `ccr.ccs.tencentyun.com/yunhan/` 下 5 个仓库：`yunhan-web`、`yunhan-admin-api`、`yunhan-admin-web`、`yunhan-spar-api`、`yunhan-spar-web`；
+- 构建 job 推送到 `ccr.ccs.tencentyun.com/yunhan/` 下 7 个仓库：`yunhan-web`、`yunhan-admin-api`、`yunhan-admin-web`、`yunhan-spar-api`、`yunhan-spar-web`、`yunhan-orderly-api`、`yunhan-orderly-web`（另有 `yunhan-visit-counter`）；
 - 基础镜像（`postgres`、`redis`、`alpine`）也在 `ccr.ccs.tencentyun.com/yunhan/` 下（由 `Sync Base Images` workflow 从 docker.io 同步，仓库名分别 `postgres`、`redis`、`alpine`）；compose 里所有 image 都带 `${IMAGE_REGISTRY}` 前缀，服务器不直连 docker.io；
 - 若 `docker compose up` 报 `failed to resolve reference "docker.io/library/..."` / `i/o timeout`：说明 compose 里还有没走 `${IMAGE_REGISTRY}` 的官方镜像，或基础镜像尚未同步到 TCR（跑 `Sync Base Images`）；
 - 登录 TCR 推送用 GitHub Secrets `TCR_USERNAME` / `TCR_PASSWORD`；服务器拉取用 `.env` 的 `REGISTRY_USER` / `REGISTRY_TOKEN`（同一套 TCR 访问凭证）；
@@ -418,16 +433,20 @@ ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP> 'id; docker ps >/dev/null && ec
 ## 数据库与数据
 
 - 首次启动（`yunhan-postgres-data` 数据卷为空）时，`initdb/postgres/01-init-databases.sh`
-  自动创建 `yunhan_spar` 并分别导入 `sql/admin/*.sql`、`sql/spar/*.sql`。
+  自动创建 `yunhan_spar` 并分别导入 `sql/admin/*.sql`、`sql/spar/*.sql`，同时创建空库 `yunhan_orderly`。
   **只在首次初始化执行一次**；之后改本仓库里的 SQL 不会自动生效，schema 变更请走项目迁移或手工 SQL。
+- **yunhan-orderly 的库不在 `initdb` 里放 SQL**：orderly-api 启动时以 `YUNHAN_DATABASE__AUTO_MIGRATE=true`
+  自动执行版本化迁移（空库建表 + 种子，存量库只跑增量，记录在 `seaql_migrations`）。
+  已初始化的服务器上线前需先幂等建空库：`Deploy yunhan-orderly` workflow 会调
+  `scripts/ensure-pg-db.sh` 自动完成（也可手工 `bash scripts/ensure-pg-db.sh yunhan_orderly`）。
 - `initdb/postgres/sql/` 是两项目 `deploy/initdb/postgres/` 的快照，schema 有更新时需手动同步；
   严禁在已有数据的服务器上删 `yunhan-postgres-data` 卷来"重建"（会清空业务数据）。
-- 上传文件在命名卷 `yunhan-admin-upload` / `yunhan-spar-upload`。
+- 上传文件在命名卷 `yunhan-admin-upload` / `yunhan-spar-upload` / `yunhan-orderly-upload`。
 - 备份统一走 **`Backup` workflow**（`.github/workflows/backup.yml`：每天北京时间 03:30 定时 + 手动 `Run workflow`），
   由它 SSH 以 `deploy` 执行服务器 `scripts/backup.sh`：
-  - PostgreSQL 各业务库 `pg_dump -Fc`（默认 `${ADMIN_DB_NAME}`、`${SPAR_DB_NAME}`，可用 `.env` 的 `BACKUP_PG_DBS` 覆盖）
+  - PostgreSQL 各业务库 `pg_dump -Fc`（默认 `${ADMIN_DB_NAME}`、`${SPAR_DB_NAME}`、`${ORDERLY_DB_NAME}`，可用 `.env` 的 `BACKUP_PG_DBS` 覆盖）
   - Redis 快照（`redis-cli SAVE` 后导出 `dump.rdb`）
-  - 上传卷 `tar.gz`（默认 `yunhan-admin-upload`、`yunhan-spar-upload`，可用 `BACKUP_UPLOAD_VOLUMES` 覆盖）
+  - 上传卷 `tar.gz`（默认 `yunhan-admin-upload`、`yunhan-spar-upload`、`yunhan-orderly-upload`，可用 `BACKUP_UPLOAD_VOLUMES` 覆盖）
   - `.env` 备份（权限 600，含密钥，勿外传）
   - 默认写入 `/var/backups/yunhan`（目录属 `deploy`，权限 700），保留 14 天（`BACKUP_KEEP_DAYS`，0 = 不清理）
   - 脚本随 `Deploy Global Config` 更新；备份只在本机，尚未接入异地/对象存储
@@ -451,7 +470,7 @@ ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP> 'id; docker ps >/dev/null && ec
 
 ### 手动回滚
 
-走 GitHub Actions：**Actions → `Rollback` → Run workflow**，`app` 填应用名（`yunhan-web` / `yunhan-admin` / `yunhan-spar` 或以后 `apps.conf` 注册的新应用）：
+走 GitHub Actions：**Actions → `Rollback` → Run workflow**，`app` 填应用名（`yunhan-web` / `yunhan-admin` / `yunhan-spar` / `yunhan-orderly` 或以后 `apps.conf` 注册的新应用）：
 
 - `tag` 留空 = 回滚到 `state/<app>.previous`（上一个成功版本）
 - `tag` 填历史镜像 tag（7~40 位十六进制 commit SHA，一般填 12 位）= 切换到指定版本
@@ -470,19 +489,21 @@ ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP> 'id; docker ps >/dev/null && ec
 新增应用**不需要改 `scripts/deploy.sh`、`scripts/setup-ssl.sh`、`scripts/rollback.sh`、`rollback.yml`**：
 `deploy.sh` 与 `setup-ssl.sh` 都从 **`apps.conf`**（应用注册表）读取配置，`rollback.yml` 的 `app` 是自由输入（按应用名调用）。
 
-新增一个项目（示例 `yunhan-orderly` / `orderly.yunhanxx.com` / 端口 10083）需要动 5 个地方：
+新增一个项目（示例 `yunhan-orderly` / `orderly.yunhanxx.com` / 端口 10084；`yunhan-orderly` 已按此接入）需要动 5 个地方：
 
 | # | 文件 | 做什么 |
 |---|---|---|
-| 1 | `apps.conf` | 追加一行：`yunhan-orderly\|orderly-api orderly-web\|orderly.yunhanxx.com\|ORDERLY_WEB_PORT\|10083\|/api/health` |
+| 1 | `apps.conf` | 追加一行：`yunhan-orderly\|orderly-api orderly-web\|orderly.yunhanxx.com\|ORDERLY_WEB_PORT\|10084\|/api/health` |
 | 2 | `docker-compose.yml` | 新增 service（端口只绑 `127.0.0.1`；双容器参考 `admin-api`/`admin-web`） |
-| 3 | `nginx/conf.d/yunhan-orderly.conf` | 复制 `yunhan-admin.conf` 改域名 / 证书路径 / 反代端口（`sed` 一行生成） |
-| 4 | `.github/workflows/deploy-yunhan-orderly.yml` | 复制 `deploy-admin.yml`（双镜像）或 `deploy.yml`（单镜像）改名（`sed` 一行生成） |
-| 5 | `.env.example` + 服务器 `.env` | 补端口变量（`ORDERLY_WEB_PORT=10083`）与新应用密钥变量 |
+| 3 | `nginx/conf.d/<app>.conf` | 复制 `yunhan-admin.conf` 改域名 / 证书路径 / 反代端口（`sed` 一行生成） |
+| 4 | `.github/workflows/deploy-<app>.yml` | 复制 `deploy-admin.yml`（双镜像）或 `deploy.yml`（单镜像）改名（`sed` 一行生成） |
+| 5 | `.env.example` + 服务器 `.env` | 补端口变量（如 `ORDERLY_WEB_PORT=10084`）与新应用密钥变量 |
 
 服务器侧只需 3 步（详见手册）：DNS 加 A 记录 → 在 Actions 手动 Run **`Deploy Global Config`**
 （同步新 `apps.conf` / `docker-compose.yml` / `nginx/conf.d/<app>.conf` / scripts 并 reload nginx）→ root 执行一次
 `./scripts/setup-ssl.sh <新域名>`（首次签证书 + 建 nginx 符号链接）→ 以 deploy 补 `.env`（含 `BACKUP_PG_DBS` / `BACKUP_UPLOAD_VOLUMES` 如适用）并手动触发新应用的 `Deploy` workflow。
+
+> yunhan-orderly 的完整上线顺序见 [docs/yunhan-orderly上线手册.md](docs/yunhan-orderly上线手册.md)。
 
 ## 本地自检
 
@@ -490,7 +511,7 @@ ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP> 'id; docker ps >/dev/null && ec
 bash -n scripts/*.sh scripts/ci/*.sh initdb/postgres/*.sh
 bash scripts/secret-scan.sh --history   # 敏感信息门禁（提交前必跑）
 IMAGE_REGISTRY=ccr.ccs.tencentyun.com/yunhan IMAGE_TAG=abc123 \
-POSTGRES_PASSWORD=x REDIS_PASSWORD=x ADMIN_JWT_SECRET=x SPAR_JWT_SECRET=x \
+POSTGRES_PASSWORD=x REDIS_PASSWORD=x ADMIN_JWT_SECRET=x SPAR_JWT_SECRET=x ORDERLY_JWT_SECRET=x \
   docker compose --env-file .env.example config >/dev/null
 python -c "import yaml,glob; [yaml.safe_load(open(f,encoding='utf-8')) for f in glob.glob('.github/workflows/*.yml')]"
 # 应用注册表自检：每行 6 个字段，前两列 app/services 不为空，nginx/conf.d/<app>.conf 存在

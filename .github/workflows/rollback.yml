@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       app:
-        description: '要回滚的应用（apps.conf 中注册的应用名，如 yunhan-web / yunhan-admin / yunhan-spar）'
+        description: '要回滚的应用（apps.conf 中注册的应用名，如 yunhan-web / yunhan-admin / yunhan-spar / yunhan-orderly）'
         required: true
         default: 'yunhan-web'
         type: string
