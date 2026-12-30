@@ -143,5 +143,5 @@ docker exec yunhan-postgres psql -U yunhan -d yunhan_orderly -c 'select version,
 | 部署成功但页面 502 | 等容器 healthy；看 `docker logs yunhan-orderly-api`（迁移失败 / 口令校验 / 数据库连不上） |
 | 日志报「超级管理员仍在使用初始化脚本中的默认口令」 | `.env` 的 `ENFORCE_INITIAL_PASSWORD_CHANGE` 不是 `false`（首次部署前）或已改密未生效（改密后） |
 | 日志报 `password authentication failed` / 找不到库 | 检查 `.env` 的 `ORDERLY_DB_NAME` 与 `ensure-pg-db.sh` 是否一致；库是否已创建 |
-| 4G 内存吃紧 | `docker stats --no-stream` 观察；orderly-api 常驻约 200~400MB，必要时按规划升配到 8G |
+| 4G 内存吃紧 / 想看实际水位 | 在服务器运行 `bash scripts/resource-report.sh`（容器占用与上限 + 宿主机内存/swap）；演示态 orderly-api 常驻约 40~90MB、容器硬顶 384MB，详见 `docs/服务器规划.md` 第 3 节 |
 | 登录时提示租户不存在 / 需要租户编码 | 默认租户编码为 `default`（种子数据）；`resolve_mode=auto` 时未绑定域名的租户需手动输入 |
