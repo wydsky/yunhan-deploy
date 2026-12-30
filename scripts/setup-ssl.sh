@@ -1,89 +1,180 @@
 #!/usr/bin/env bash
 # ==============================================================================
-#  首次签发 Let's Encrypt 证书（webroot 方式）——仅首次初始化时由 root 执行
+#  域名 HTTPS 证书签发 + nginx 站点挂载（仅 root 执行）
 # ------------------------------------------------------------------------------
-#  除签证书外，还在 /etc/nginx 下建立指向 /opt/yunhan-deploy/nginx/ 的符号链接：
-#    /etc/nginx/conf.d/00-default.conf
-#    /etc/nginx/conf.d/<app>.conf
-#    /etc/nginx/snippets/yunhan-ssl.conf
-#  之后更新本仓库里的 nginx 配置，经 GitHub Actions 同步并部署即可自动生效；
-#  deploy.sh 只需要 nginx -t + reload（deploy 用户经 sudo 白名单执行）。
+#  做什么：
+#    1) 建立基础符号链接：/etc/nginx/conf.d/00-default.conf（ACME 兜底）、
+#       /etc/nginx/snippets/yunhan-ssl.conf（通用 TLS 参数）
+#    2) 对目标域名：没有证书则用 webroot 方式向 Let's Encrypt 签发；
+#       建立 /etc/nginx/conf.d/<app>.conf -> 本仓库 nginx/conf.d/<app>.conf 符号链接；
+#       nginx -t 通过后 reload（失败会撤销本次新建的链接）
+#  已存在证书且符号链接正确时直接跳过（幂等，可反复调用）。
 #
-#  用法（root，每个域名一次）：
-#    sudo ./scripts/setup-ssl.sh www.yunhanxx.com
-#    sudo ./scripts/setup-ssl.sh admin.yunhanxx.com
-#    sudo ./scripts/setup-ssl.sh spar.yunhanxx.com
-#    新增应用/新域名：先在 apps.conf 注册域名（app|...|新域名|...|...），
-#    并在 nginx/conf.d/<app>.conf 写好 server_name，再执行本脚本即可
+#  用法：
+#    手工（服务器 · root）：
+#      sudo ./scripts/setup-ssl.sh <域名>     # 只确保该域名（必须已在 apps.conf 注册）
+#      sudo ./scripts/setup-ssl.sh --all      # 确保 apps.conf 里所有域名（已就绪的跳过）
+#    自动化（GitHub Actions 经 install-ssl-helper.sh 安装后的 root 辅助脚本）：
+#      sudo -n /usr/local/sbin/yunhan-setup-ssl <域名|--all>
+#      由 scripts/deploy.sh（应用部署时按需补证书）与 .github/workflows/setup-ssl.yml 调用
+#
 #  依赖：nginx 已运行、80 端口可达、域名已解析到本机；邮箱取 .env 的 ACME_EMAIL
+#  注意：更新本文件后需在服务器以 root 重跑一次 scripts/install-ssl-helper.sh，
+#        把新版本同步到 /usr/local/sbin/yunhan-setup-ssl。
 # ==============================================================================
 set -euo pipefail
 
-DOMAIN="${1:-www.yunhanxx.com}"
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "${SCRIPT_DIR}/../apps.conf" ]; then
+  # 直接在仓库内执行（/opt/yunhan-deploy/scripts/setup-ssl.sh）
+  ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+else
+  # 作为已安装的 root 辅助脚本执行（/usr/local/sbin/yunhan-setup-ssl）
+  ROOT_DIR="${YUNHAN_DEPLOY_DIR:-/opt/yunhan-deploy}"
+fi
 cd "$ROOT_DIR"
 
 if [ "$(id -u)" -ne 0 ]; then
-  echo "首次签发证书需要 root：sudo $0 $DOMAIN" >&2
+  echo "需要 root 权限：sudo $0 ${1:-<域名>}（自动化请通过 GitHub Actions 的 Setup SSL 或应用 Deploy）" >&2
   exit 1
 fi
 
-# 通过 apps.conf 把域名映射到 nginx/conf.d/<app>.conf（新增应用无需改本脚本）
-APPS_CONF="${ROOT_DIR}/apps.conf"
-APP_CONF=""
-if [ -f "$APPS_CONF" ]; then
-  while IFS='|' read -r _app _services _domain _rest; do
-    case "$_app" in
-      ''|'#'*) continue ;;
-    esac
-    if [ "$_domain" = "$DOMAIN" ]; then
-      if [ -f "nginx/conf.d/${_app}.conf" ]; then
-        APP_CONF="${_app}.conf"
-      fi
-      break
-    fi
-  done < "$APPS_CONF"
+TARGET="${1:-}"
+if [ "$TARGET" = "--all" ] || [ "$TARGET" = "all" ]; then
+  TARGET=""
 fi
-if [ -z "$APP_CONF" ]; then
-  echo "域名 ${DOMAIN} 未在 apps.conf 注册（或对应的 nginx/conf.d/<app>.conf 不存在）" >&2
-  echo "请先在 apps.conf 追加一行，并在 nginx/conf.d/<app>.conf 写入 server_name ${DOMAIN};" >&2
-  echo "详见 docs/新增应用操作手册.md" >&2
+
+DOMAIN_RE='^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+APP_RE='^[a-z0-9][a-z0-9-]*$'
+if [ -n "$TARGET" ] && ! [[ "$TARGET" =~ $DOMAIN_RE ]]; then
+  echo "非法域名参数：${TARGET}" >&2
   exit 1
 fi
 
-EMAIL="${ACME_EMAIL:-}"
-if [ -z "$EMAIL" ] && [ -f .env ]; then
-  # shellcheck disable=SC1091
-  set -a; . ./.env; set +a
-  EMAIL="${ACME_EMAIL:-}"
+command -v certbot >/dev/null 2>&1 || { echo "缺少 certbot（apt-get install -y certbot）" >&2; exit 1; }
+[ -f "${ROOT_DIR}/apps.conf" ] || { echo "缺少 ${ROOT_DIR}/apps.conf" >&2; exit 1; }
+[ -d "${ROOT_DIR}/nginx/conf.d" ] || { echo "缺少 ${ROOT_DIR}/nginx/conf.d" >&2; exit 1; }
+
+# ACME 邮箱：只提取 .env 中的 ACME_EMAIL，不 source 整份 .env
+EMAIL=""
+if [ -f "${ROOT_DIR}/.env" ]; then
+  EMAIL="$(grep -E '^ACME_EMAIL=' "${ROOT_DIR}/.env" 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d '\r' || true)"
 fi
+EMAIL="${EMAIL:-${ACME_EMAIL:-}}"
+q="'"
+EMAIL="${EMAIL#\"}"; EMAIL="${EMAIL%\"}"
+EMAIL="${EMAIL#${q}}"; EMAIL="${EMAIL%${q}}"
 if [ -z "$EMAIL" ] || [ "$EMAIL" = "admin@example.com" ]; then
-  echo "请先在 .env 设置真实 ACME_EMAIL（当前为空或示例值）" >&2
+  echo "请先在 ${ROOT_DIR}/.env 设置真实 ACME_EMAIL（当前为空或示例值）" >&2
   exit 1
 fi
 
-echo "==> 安装 80 兜底配置（ACME 校验入口）"
-mkdir -p /var/www/certbot /etc/nginx/snippets
-ln -sfn "${ROOT_DIR}/nginx/conf.d/00-default.conf" /etc/nginx/conf.d/00-default.conf
-nginx -t
-systemctl reload nginx
+# 基础 ACME / TLS 配置（仅当链接缺失或指向变化时 reload）
+ensure_base() {
+  local changed=0 link target
+  mkdir -p /var/www/certbot /etc/nginx/snippets /etc/nginx/conf.d
+  link="/etc/nginx/conf.d/00-default.conf"
+  target="${ROOT_DIR}/nginx/conf.d/00-default.conf"
+  if [ "$(readlink "$link" 2>/dev/null || true)" != "$target" ]; then
+    ln -sfn "$target" "$link"; changed=1
+  fi
+  link="/etc/nginx/snippets/yunhan-ssl.conf"
+  target="${ROOT_DIR}/nginx/snippets/ssl-params.conf"
+  if [ "$(readlink "$link" 2>/dev/null || true)" != "$target" ]; then
+    ln -sfn "$target" "$link"; changed=1
+  fi
+  if [ "$changed" -eq 1 ]; then
+    echo "==> 建立基础 nginx 链接（00-default / ssl-params）并 reload"
+    nginx -t
+    systemctl reload nginx
+  fi
+}
 
-if [ -f "/etc/letsencrypt/live/${DOMAIN}/fullchain.pem" ]; then
-  echo "==> 证书已存在，跳过签发：/etc/letsencrypt/live/${DOMAIN}"
-else
-  echo "==> 使用 webroot 签发证书：${DOMAIN}"
-  certbot certonly --webroot -w /var/www/certbot \
-    -d "$DOMAIN" \
-    --email "$EMAIL" \
-    --agree-tos --no-eff-email --non-interactive
+# 确保单个应用的域名证书与站点符号链接
+ensure_one() {
+  local app="$1" domain="$2"
+  local conf="${ROOT_DIR}/nginx/conf.d/${app}.conf"
+  local link="/etc/nginx/conf.d/${app}.conf"
+  local cert="/etc/letsencrypt/live/${domain}/fullchain.pem"
+
+  if [ ! -f "$conf" ]; then
+    echo "!! ${app}: 缺少站点配置 ${conf}" >&2
+    return 1
+  fi
+
+  if [ -f "$cert" ] && [ -L "$link" ] && [ "$(readlink "$link" 2>/dev/null || true)" = "$conf" ]; then
+    echo "  [OK] ${domain}（证书与 nginx 站点链接已就绪，跳过）"
+    return 0
+  fi
+
+  if [ -f "$cert" ]; then
+    echo "==> 证书已存在，跳过签发：${cert}"
+  else
+    echo "==> 使用 webroot 签发证书：${domain}"
+    certbot certonly --webroot -w /var/www/certbot \
+      -d "$domain" \
+      --email "$EMAIL" \
+      --agree-tos --no-eff-email --non-interactive
+  fi
+
+  local had_link=0 prev_target=""
+  if [ -L "$link" ]; then
+    had_link=1; prev_target="$(readlink "$link" 2>/dev/null || true)"
+  elif [ -e "$link" ]; then
+    had_link=1; prev_target="$link"
+  fi
+
+  ln -sfn "$conf" "$link"
+  if ! nginx_out="$(nginx -t 2>&1)"; then
+    echo "$nginx_out" >&2
+    echo "!! nginx -t 失败，撤销站点链接：${link}" >&2
+    if [ "$had_link" -eq 1 ] && [ -n "$prev_target" ]; then
+      ln -sfn "$prev_target" "$link"
+    else
+      rm -f "$link"
+    fi
+    nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || true
+    return 1
+  fi
+  systemctl reload nginx
+  echo "==> 完成：${domain}（已挂载 ${link} -> ${conf}）"
+}
+
+echo "==> 检查基础 ACME / TLS 配置（${ROOT_DIR}）"
+ensure_base
+
+matched=0
+while IFS='|' read -r app _services domain _rest; do
+  case "$app" in
+    ''|'#'*) continue ;;
+  esac
+  if ! [[ "$app" =~ $APP_RE ]]; then
+    echo "!! 跳过 apps.conf 中非法应用名：${app}" >&2
+    continue
+  fi
+  if ! [[ "$domain" =~ $DOMAIN_RE ]]; then
+    echo "!! 跳过 ${app}: 非法域名 ${domain}" >&2
+    continue
+  fi
+  if [ -n "$TARGET" ] && [ "$domain" != "$TARGET" ]; then
+    continue
+  fi
+  matched=$((matched + 1))
+  if ! ensure_one "$app" "$domain"; then
+    echo "!! ${domain} 证书签发 / nginx 挂载失败" >&2
+    exit 1
+  fi
+done < "${ROOT_DIR}/apps.conf"
+
+if [ "$matched" -eq 0 ]; then
+  if [ -n "$TARGET" ]; then
+    echo "域名 ${TARGET} 未在 apps.conf 注册（或未配置对应 nginx 站点）" >&2
+    echo "请先在 apps.conf 追加一行，并在 nginx/conf.d/<app>.conf 写入 server_name ${TARGET};" >&2
+  else
+    echo "apps.conf 里没有任何可处理的域名" >&2
+  fi
+  exit 1
 fi
 
-echo "==> 建立 nginx 配置符号链接（指向 ${ROOT_DIR}/nginx）"
-ln -sfn "${ROOT_DIR}/nginx/snippets/ssl-params.conf" /etc/nginx/snippets/yunhan-ssl.conf
-ln -sfn "${ROOT_DIR}/nginx/conf.d/${APP_CONF}" "/etc/nginx/conf.d/${APP_CONF}"
-nginx -t
-systemctl reload nginx
-
-echo "==> 完成：${DOMAIN}"
-echo "    之后更新 ${ROOT_DIR}/nginx/ 下的配置，经 GitHub Actions 同步部署即可生效"
+echo "==> 全部完成（本次处理 ${matched} 个域名）"
 echo "    自动续期由 certbot.timer 负责（systemctl list-timers | grep certbot）"

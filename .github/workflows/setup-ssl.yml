@@ -1,0 +1,52 @@
+name: Setup SSL
+
+# 自动签发域名证书并挂载 nginx 站点（幂等：已就绪的域名自动跳过）
+# 触发方式：仅手动触发（GitHub → Actions → 本 workflow → Run workflow）
+# 作用：以 deploy 用户 SSH 登录服务器，经 sudoers 白名单调用 root 辅助脚本
+#       /usr/local/sbin/yunhan-setup-ssl --all
+# 注意：
+#   - 服务器需已完成一次性安装：scripts/bootstrap.sh（新机自动）或
+#     root 执行 `cd /opt/yunhan-deploy && bash scripts/install-ssl-helper.sh`（存量服务器）
+#   - 域名 DNS 必须已解析到本机、80 端口可从公网访问、.env 的 ACME_EMAIL 有效
+#   - 首次部署某个应用时，Deploy workflow 也会自动签发该应用域名，不一定需要先手动跑本 workflow
+# 范围：只处理证书与 /etc/nginx/conf.d/<app>.conf 符号链接；nginx 配置本身由 Deploy Global Config 同步。
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: setup-ssl
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  setup-ssl:
+    name: 签发证书并挂载 nginx
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    steps:
+      - name: 配置 SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          set -euo pipefail
+          [ -n "${SSH_PRIVATE_KEY}" ] || { echo "缺少 secret: DEPLOY_SSH_KEY" >&2; exit 1; }
+          [ -n "${SSH_HOST}" ] || { echo "缺少 secret: DEPLOY_HOST" >&2; exit 1; }
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "${SSH_PRIVATE_KEY}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "${SSH_PORT:-22}" -H "${SSH_HOST}" >> ~/.ssh/known_hosts
+
+      - name: 调用证书辅助脚本（确保 apps.conf 全部域名证书 + nginx 站点链接）
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+        run: |
+          set -euo pipefail
+          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+            'if [ ! -x /usr/local/sbin/yunhan-setup-ssl ]; then echo "服务器尚未安装证书辅助脚本；请以 root 执行一次：cd /opt/yunhan-deploy && bash scripts/install-ssl-helper.sh" >&2; exit 1; fi; sudo -n /usr/local/sbin/yunhan-setup-ssl --all'

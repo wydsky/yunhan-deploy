@@ -7,8 +7,8 @@
 #    2) 创建部署用户 deploy（密码锁定，只能 SSH 密钥登录），加入 docker 组
 #    3) 写入 deploy 的 SSH 公钥（DEPLOY_PUBKEY / DEPLOY_PUBKEY_FILE）
 #    4) /opt/yunhan-deploy 归 deploy 所有；/var/backups/yunhan 归 deploy 所有
-#    5) 写入 /etc/sudoers.d/yunhan-deploy：只允许 deploy 免密执行
-#         nginx -t  /  systemctl reload nginx
+#    5) 安装 root 证书辅助脚本 /usr/local/sbin/yunhan-setup-ssl 并写入 sudoers 白名单：
+#         只允许 deploy 免密执行 nginx -t / systemctl reload nginx / yunhan-setup-ssl
 #    6) UFW 放行 22/80/443、2G swap、certbot 续期 reload 钩子
 #
 #  用法（先 clone 本仓库到 /opt/yunhan-deploy，以 root 在 /opt/yunhan-deploy 下执行）：
@@ -102,19 +102,11 @@ fi
 # 备份目录也归 deploy：日常备份以 deploy 身份执行（docker 在 docker 组）
 install -d -m 700 -o "$DEPLOY_USER" -g "$DEPLOY_USER" "$BACKUP_DIR"
 
-echo "[5/8] 写入 sudoers 白名单（仅 nginx 校验与重载）..."
+echo "[5/8] 安装证书辅助脚本并写入 sudoers 白名单（nginx 校验/重载 + yunhan-setup-ssl）..."
 [ -x "$NGINX_BIN" ] || { echo "找不到 ${NGINX_BIN}" >&2; exit 1; }
 [ -x "$SYSTEMCTL_BIN" ] || { echo "找不到 ${SYSTEMCTL_BIN}" >&2; exit 1; }
-SUDOERS_FILE="/etc/sudoers.d/yunhan-deploy"
-cat > "${SUDOERS_FILE}.tmp" <<SUDOERS
-# 由 yunhan-deploy/scripts/bootstrap.sh 生成
-# 只允许 ${DEPLOY_USER} 免密执行 nginx 配置校验与重载（scripts/deploy.sh 用到）
-${DEPLOY_USER} ALL=(root) NOPASSWD: ${NGINX_BIN} -t, ${SYSTEMCTL_BIN} reload nginx
-SUDOERS
-chmod 440 "${SUDOERS_FILE}.tmp"
-visudo -cf "${SUDOERS_FILE}.tmp"
-mv "${SUDOERS_FILE}.tmp" "${SUDOERS_FILE}"
-echo "  已写入 ${SUDOERS_FILE}"
+DEPLOY_USER="$DEPLOY_USER" NGINX_BIN="$NGINX_BIN" SYSTEMCTL_BIN="$SYSTEMCTL_BIN" \
+  bash "${DEPLOY_ROOT}/scripts/install-ssl-helper.sh"
 
 echo "[6/8] 防火墙（22 / 80 / 443）..."
 ufw allow OpenSSH
@@ -164,11 +156,11 @@ cat <<DONE
        cd ${DEPLOY_ROOT}
        cp .env.example .env && chmod 600 .env && vim .env
        exit
-  4) 回到 root 会话，签发证书并建立 nginx 符号链接（每个域名一次）：
-       cd ${DEPLOY_ROOT}
-       sudo ./scripts/setup-ssl.sh www.yunhanxx.com
-       sudo ./scripts/setup-ssl.sh admin.yunhanxx.com
-       sudo ./scripts/setup-ssl.sh spar.yunhanxx.com
+  4) 证书与 nginx 站点挂载已改为自动化（本脚本已安装 /usr/local/sbin/yunhan-setup-ssl）：
+       - 首次部署每个应用时，Deploy workflow 会自动签发该域名证书并建立 nginx 符号链接；
+       - 也可在 GitHub Actions 手动运行 Setup SSL 一次性检查/签发 apps.conf 全部域名；
+       - 仅在自动化不可用（如未安装辅助脚本）时才需 root 手工执行：
+           cd ${DEPLOY_ROOT} && sudo ./scripts/setup-ssl.sh <域名>
   5) GitHub 仓库配置 Secrets（DEPLOY_HOST / DEPLOY_SSH_KEY），在 Actions 触发三个 Deploy workflow
   6) 确认 deploy 私钥能直接登录本机、且 Actions 部署至少成功一次后，再禁用 root 登录：
        sudo ./scripts/harden-ssh.sh

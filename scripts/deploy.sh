@@ -8,14 +8,17 @@
 #
 #  支持的应用（apps.conf）：yunhan-web / yunhan-admin / yunhan-spar / yunhan-orderly / 以后新注册的应用
 #
-#  权限模型（见 scripts/bootstrap.sh）：
+#  权限模型（见 scripts/bootstrap.sh / scripts/install-ssl-helper.sh）：
 #    - deploy 在 docker 组：可执行 docker compose pull / up / logs / login
 #    - deploy 无通用 sudo；sudoers 白名单只放行：
 #        /usr/sbin/nginx -t  /  /usr/bin/systemctl reload nginx
-#    - nginx 站点配置通过 /etc/nginx/conf.d 符号链接指向本仓库 nginx/，
-#      由 scripts/setup-ssl.sh 首次建立；本脚本只做校验 + reload
+#        /usr/local/sbin/yunhan-setup-ssl（root 拥有的证书辅助脚本，只接受合法域名/--all）
+#    - nginx 站点配置通过 /etc/nginx/conf.d 符号链接指向本仓库 nginx/；
+#      本脚本在拉镜像前会检查证书与符号链接，缺失时自动调用辅助脚本签发 + 挂载
+#      （首次部署无需再登录服务器手工跑 setup-ssl.sh）
 #
 #  流程（任何一步失败都会自动回滚容器）：
+#    0) 检查域名证书与 nginx 站点挂载（缺失则自动签发/挂载，失败直接退出不改动容器）
 #    1) pull 镜像（失败 = 现网未变更，直接退出）
 #    2) compose up -d
 #    3) 健康自检：直连 http://127.0.0.1:<port><health_path> 返回 2xx（轮询 60s）
@@ -88,6 +91,33 @@ if [ -f "state/${APP}.current" ]; then
   PREV="$(cat "state/${APP}.current")"
 fi
 HISTORY="state/${APP}.history"
+
+# ------------------------------------------------------------------------------
+# [前置] 确保域名证书与 nginx 站点符号链接存在（缺失时自动通过 root 辅助脚本签发/挂载）
+#   - 已就绪（证书 + 符号链接都正确）：直接跳过，不调用 sudo
+#   - 缺失且已安装 /usr/local/sbin/yunhan-setup-ssl：自动签发证书 + 建链接 + reload
+#   - 缺失且未安装辅助脚本：给出一次性安装命令并退出（不改动现有容器）
+# ------------------------------------------------------------------------------
+if [ -f "nginx/conf.d/${APP}.conf" ]; then
+  echo "==> 检查域名证书与 nginx 站点挂载（${DOMAIN}）"
+  if [ -f "/etc/letsencrypt/live/${DOMAIN}/fullchain.pem" ] && [ -L "/etc/nginx/conf.d/${APP}.conf" ] \
+     && [ "$(readlink "/etc/nginx/conf.d/${APP}.conf" 2>/dev/null || true)" = "${ROOT_DIR}/nginx/conf.d/${APP}.conf" ]; then
+    echo "    已就绪（证书 + 站点符号链接存在，跳过）"
+  elif [ -x /usr/local/sbin/yunhan-setup-ssl ]; then
+    echo "    证书或站点链接缺失，自动调用 root 辅助脚本签发/挂载：sudo -n /usr/local/sbin/yunhan-setup-ssl ${DOMAIN}"
+    if ! sudo -n /usr/local/sbin/yunhan-setup-ssl "$DOMAIN"; then
+      echo "!! 证书签发或 nginx 站点挂载失败：请检查 DNS ${DOMAIN} 是否已解析到本机、80 端口可达、.env 的 ACME_EMAIL 有效" >&2
+      echo "$(now_ts) ${APP} ${TAG} failed reason=ssl" >> "$HISTORY"
+      exit 1
+    fi
+  else
+    echo "!! 域名 ${DOMAIN} 缺证书或 nginx 站点符号链接，且服务器未安装证书辅助脚本" >&2
+    echo "   一次性安装（服务器 · root）：cd /opt/yunhan-deploy && bash scripts/install-ssl-helper.sh" >&2
+    echo "   安装后重跑本次 Deploy 即自动签发（也可在 Actions 运行 Setup SSL workflow）" >&2
+    echo "$(now_ts) ${APP} ${TAG} failed reason=ssl-helper-missing" >> "$HISTORY"
+    exit 1
+  fi
+fi
 
 # ------------------------------------------------------------------------------
 # 自动回滚：容器切回上一版本 -> 再次健康 + HTTPS 自检
@@ -194,11 +224,11 @@ echo "    健康自检通过（直连 127.0.0.1:${PORT}）"
 echo "==> [4/5] 校验并重载宿主机 nginx，并做 HTTPS 可访问自检（${DOMAIN}）"
 if [ -f "nginx/conf.d/${APP}.conf" ]; then
   if [ ! -f "/etc/letsencrypt/live/${DOMAIN}/fullchain.pem" ]; then
-    echo "    !! 证书 /etc/letsencrypt/live/${DOMAIN} 不存在，跳过 nginx 重载与 HTTPS 自检"
-    echo "       首次上线请先在服务器由 root 执行一次：sudo ./scripts/setup-ssl.sh ${DOMAIN}"
+    echo "    !! 证书 /etc/letsencrypt/live/${DOMAIN} 不存在（前置步骤未完成），跳过 nginx 重载与 HTTPS 自检"
+    echo "       请运行 Actions → Setup SSL，或在服务器 root 执行：./scripts/setup-ssl.sh ${DOMAIN}"
   elif [ ! -L "/etc/nginx/conf.d/${APP}.conf" ]; then
     echo "    !! /etc/nginx/conf.d/${APP}.conf 尚未指向本仓库配置（未建立符号链接），跳过 nginx 重载与 HTTPS 自检"
-    echo "       首次上线请先在服务器由 root 执行一次：sudo ./scripts/setup-ssl.sh ${DOMAIN}"
+    echo "       请运行 Actions → Setup SSL，或在服务器 root 执行：./scripts/setup-ssl.sh ${DOMAIN}"
   else
     if ! nginx_out="$(sudo -n /usr/sbin/nginx -t 2>&1)"; then
       echo "$nginx_out" >&2

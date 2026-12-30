@@ -8,7 +8,7 @@
 #    2) 每个 service 容器 running；有 healthcheck 的必须 healthy（最多等 60s）
 #    3) 直连 http://127.0.0.1:<port><health_path> 返回 2xx
 #    4) 经宿主机 nginx 的 https://<domain><health_path> 可访问（TLS 证书 + 反代 + 后端全链路）
-#       （若站点尚未由 root 执行 setup-ssl.sh 托管，跳过并提示）
+#       （若站点尚未完成证书签发/nginx 挂载，跳过并提示：正常流程由 deploy.sh 自动完成）
 #  任一失败返回非 0，由 GitHub Actions 据此触发自动回滚。
 # ==============================================================================
 set -euo pipefail
@@ -108,7 +108,7 @@ if nginx_managed; then
     bad "HTTPS 不可访问 https://${DOMAIN}${HEALTH_PATH}（检查 nginx 配置 / 证书 / 反代端口）"
   fi
 else
-  echo "  [SKIP] nginx 站点尚未托管（缺 nginx/conf.d/${APP}.conf、证书 /etc/letsencrypt/live/${DOMAIN} 或 /etc/nginx/conf.d/${APP}.conf 符号链接；首次上线需 root 执行 sudo ./scripts/setup-ssl.sh ${DOMAIN}）"
+  echo "  [SKIP] nginx 站点尚未托管（缺 nginx/conf.d/${APP}.conf、证书 /etc/letsencrypt/live/${DOMAIN} 或 /etc/nginx/conf.d/${APP}.conf 符号链接；请运行 Actions → Setup SSL 或在服务器 root 执行 ./scripts/setup-ssl.sh ${DOMAIN}）"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

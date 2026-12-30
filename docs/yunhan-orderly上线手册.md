@@ -7,7 +7,8 @@
 > 约定：
 > - `本地` = 你的 Windows 电脑 Git Bash，仓库 `D:\AIWorkSpace\projects\yunhan-deploy`
 > - `服务器 · deploy` = `ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP>`
-> - `服务器 · root` = 仅签新域名证书时用一次
+> - 证书签发与 nginx 站点挂载已自动化：Actions 以 deploy 身份经 sudoers 调用 root 辅助脚本
+>   `/usr/local/sbin/yunhan-setup-ssl`，**不再需要人工登录 root 执行命令**（存量服务器仅需一次性安装该辅助脚本）
 
 ## 接入清单（本仓库已配置好的内容）
 
@@ -65,18 +66,28 @@ grep '^ORDERLY_' .env
 
 到 GitHub → **Actions** → **Deploy Global Config** → **Run workflow**（分支 `main`）。
 它会同步 `apps.conf`、`docker-compose.yml`、`nginx/conf.d/yunhan-orderly.conf`、
-`scripts/ensure-pg-db.sh`、`initdb/` 等全局文件，校验 compose 语法并 reload nginx；
-`yunhan-orderly` 尚未部署过会显示 `[SKIP]` 自检，属正常。
+`scripts/ensure-pg-db.sh`、`scripts/install-ssl-helper.sh`、`scripts/setup-ssl.sh`、`initdb/` 等全局文件，
+校验 compose 语法并 reload nginx；`yunhan-orderly` 尚未部署过会显示 `[SKIP]` 自检，属正常。
 
-## 第 3 步：签发证书并挂上 nginx（服务器 · root，仅一次）
+## 第 3 步：安装证书辅助脚本（存量服务器 root 一次性；新服务器已由 bootstrap 自动装好）
+
+证书签发与 `/etc/nginx/conf.d/yunhan-orderly.conf` 符号链接现已全自动：
+`Deploy yunhan-orderly` 在拉镜像前发现域名缺证书/站点链接时，会自动调用 root 辅助脚本完成签发与挂载
+（也可在 Actions 手动跑 **Setup SSL** 一次性处理 apps.conf 中所有域名）。
+
+前提是服务器已安装该辅助脚本（由 `bootstrap.sh` 安装，位置 `/usr/local/sbin/yunhan-setup-ssl`）。
+**如果这台服务器是在本次改动之前初始化的**，以 root 执行一次（之后不再需要 root）：
 
 ```bash
-cd /opt/yunhan-deploy
-./scripts/setup-ssl.sh orderly.yunhanxx.com
+# 服务器 · root · /opt/yunhan-deploy（确认第 2 步 Deploy Global Config 已同步新脚本）
+ls -l /usr/local/sbin/yunhan-setup-ssl 2>/dev/null && echo "已安装，可跳过"
+cd /opt/yunhan-deploy && bash scripts/install-ssl-helper.sh
 ```
 
-预期最后输出 `==> 完成：orderly.yunhanxx.com`。它会把
-`/etc/nginx/conf.d/yunhan-orderly.conf` 建为指向本仓库配置的符号链接。
+> 预期输出 `==> 完成`，并把 `/usr/local/sbin/yunhan-setup-ssl` 与 sudoers 白名单写好。
+> 安装后第 4 步的 Deploy 会自动输出 `==> 完成：orderly.yunhanxx.com（已挂载 ...）`，无需手工 `setup-ssl.sh`；
+> 也可在 Actions 里运行一次 **Setup SSL** 验证（幂等，可重复点）。
+> 临时手工备用命令（仅自动化不可用时，服务器 · root）：`cd /opt/yunhan-deploy && ./scripts/setup-ssl.sh orderly.yunhanxx.com`
 
 ## 第 4 步：部署 `Deploy yunhan-orderly`（Actions 手动触发）
 
@@ -86,7 +97,7 @@ GitHub → **Actions** → **Deploy yunhan-orderly** → **Run workflow**：
 - 流程：
   1. 构建 `yunhan-orderly-api`、`yunhan-orderly-web` 并推送到 TCR（tag = 源码 commit 前 12 位）；
   2. `确保数据库存在`：调 `scripts/ensure-pg-db.sh "${ORDERLY_DB_NAME:-yunhan_orderly}"`（库不存在则创建空库）；
-  3. `deploy.sh yunhan-orderly <tag>`：pull → `up -d orderly-api orderly-web` → 直连健康检查 → nginx reload → HTTPS 自检；
+  3. `deploy.sh yunhan-orderly <tag>`：检查/自动签发证书并挂载 nginx → pull → `up -d orderly-api orderly-web` → 直连健康检查 → nginx reload → HTTPS 自检；
      `orderly-api` 第一次启动会自动跑迁移建表 + 种子，健康检查轮询 60s（首次建表/种子可能需要几秒）；
   4. `selfcheck.sh` 复核；任一步失败自动回滚（首次部署失败会停掉容器）；
   5. 结果推送企业微信。
@@ -141,6 +152,7 @@ docker exec yunhan-postgres psql -U yunhan -d yunhan_orderly -c 'select version,
 | `Deploy yunhan-orderly` 在「确保数据库存在」报缺少脚本 | 先跑 `Deploy Global Config` 同步 `scripts/ensure-pg-db.sh` |
 | `Deploy Global Config` 校验 compose 报 `ORDERLY_JWT_SECRET missing` | 第 1 步没在服务器 `.env` 生成 `ORDERLY_JWT_SECRET`，补上后重跑 |
 | 部署成功但页面 502 | 等容器 healthy；看 `docker logs yunhan-orderly-api`（迁移失败 / 口令校验 / 数据库连不上） |
+| 部署在「检查域名证书与 nginx 站点挂载」失败 | 多为 DNS `orderly.yunhanxx.com` 未解析到本机 / 80 端口不通 / `.env` 的 `ACME_EMAIL` 无效；或辅助脚本未安装（服务器 root 执行 `bash scripts/install-ssl-helper.sh`） |
 | 日志报「超级管理员仍在使用初始化脚本中的默认口令」 | 服务器 `.env` 显式设了 `ENFORCE_INITIAL_PASSWORD_CHANGE=true`；演示环境改成 `false`（或删掉该行）后重跑，无需改密 |
 | 日志报 `password authentication failed` / 找不到库 | 检查 `.env` 的 `ORDERLY_DB_NAME` 与 `ensure-pg-db.sh` 是否一致；库是否已创建 |
 | 4G 内存吃紧 / 想看实际水位 | 在服务器运行 `bash scripts/resource-report.sh`（容器占用与上限 + 宿主机内存/swap）；演示态 orderly-api 常驻约 40~90MB、容器硬顶 384MB，详见 `docs/服务器规划.md` 第 3 节 |

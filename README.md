@@ -6,10 +6,11 @@
 > ## 部署规则（必读）
 >
 > 1. **服务器部署只用 `deploy` 用户**，不用 root；root SSH 登录在上线稳定后禁用。
-> 2. **首次初始化**（创建用户、装 Docker、签证书、建符号链接）允许在服务器上由 root 操作，仅一次。
+> 2. **首次初始化**（创建用户、装 Docker、安装证书辅助脚本）允许在服务器上由 root 操作，仅一次；之后证书签发与 nginx 站点挂载由 Actions 自动完成。
 > 3. **此后所有部署与变更**（容器、镜像、nginx、脚本、SQL、compose、备份脚本）一律通过 **GitHub Actions** 完成：
 >    改本仓库 → push `main` → 到 GitHub Actions 手动触发对应 workflow，**禁止在服务器上手工改这些文件**。
->    - 应用版本发布 → 对应应用的 `Deploy <app>` workflow
+>    - 应用版本发布 → 对应应用的 `Deploy <app>` workflow（部署前自动签发/挂载该应用域名证书）
+>    - 证书/站点挂载单独检查或补签 → **`Setup SSL`** workflow（幂等；通常不需要单独点）
 >    - 全局文件（`nginx/`、`scripts/`、`docker-compose.yml`、`apps.conf`、`initdb/`、备份脚本）→ 统一走 **`Deploy Global Config`** workflow（不随某个应用部署）
 > 4. **服务器上唯一允许的手工改动是 `/opt/yunhan-deploy/.env`**（环境变量 / 密钥），
 >    以 `deploy` 身份编辑，权限 `600`；所有 workflow 都不会覆盖它。
@@ -86,11 +87,12 @@
 `deploy` 的权限由 `scripts/bootstrap.sh` 一次性配置：
 
 - **docker 组**：`docker compose pull / up / logs`、`docker exec` 备份都无需 sudo
-- **sudoers 白名单** `/etc/sudoers.d/yunhan-deploy`：只允许免密执行两条命令
+- **sudoers 白名单** `/etc/sudoers.d/yunhan-deploy`：只允许免密执行三条命令
   - `/usr/sbin/nginx -t`
   - `/usr/bin/systemctl reload nginx`
+  - `/usr/local/sbin/yunhan-setup-ssl`（root 拥有的证书辅助脚本，内部只接受 apps.conf 已注册的合法域名或 `--all`）
 - **nginx 站点配置**：`/etc/nginx/conf.d/{00-default,yunhan-*.conf}`、`/etc/nginx/snippets/yunhan-ssl.conf`
-  都是指向 `/opt/yunhan-deploy/nginx/...` 的符号链接（`scripts/setup-ssl.sh` 首次建立）。
+  都是指向 `/opt/yunhan-deploy/nginx/...` 的符号链接（`scripts/setup-ssl.sh` 建立，或由 `Deploy <app>` / `Setup SSL` 自动按需建立）。
   所以 `Deploy Global Config` workflow 把全局文件同步到 `/opt/yunhan-deploy` 后，nginx 配置更新自动就位并校验 reload。
 - **目录归属**：`/opt/yunhan-deploy`（含 `.env`、`state/`）、`/var/backups/yunhan` 全部归 `deploy:deploy`。
 
@@ -136,7 +138,8 @@
 ├── visit-counter/                 # 官网访问量计数服务（Go 单二进制，复用共享 Redis db 2）
 ├── scripts/
 │   ├── bootstrap.sh               # 服务器一次性初始化（root）：软件/用户/目录/sudoers/ufw/swap
-│   ├── setup-ssl.sh               # 首次签 Let's Encrypt 证书 + 建立 nginx 符号链接（root）
+│   ├── setup-ssl.sh               # 签 Let's Encrypt 证书 + 挂载 nginx 站点（root；装为 /usr/local/sbin/yunhan-setup-ssl）
+│   ├── install-ssl-helper.sh      # 一次性（root）：安装上述辅助脚本 + sudoers 白名单（bootstrap 自动调用）
 │   ├── harden-ssh.sh              # 上线稳定后禁用 root SSH 登录与密码登录（root，一次性）
 │   ├── deploy.sh                  # 应用部署（deploy）：拉镜像 → 起容器 → 健康自检 → nginx reload/HTTPS 自检 → 记录版本；失败自动回滚容器
 │   ├── rollback.sh                # 回滚到上一版本/指定 tag（Rollback workflow 或自检失败时调用）
@@ -246,7 +249,7 @@ DEPLOY_PUBKEY='ssh-ed25519 AAAA... github-actions@yunhan-deploy' bash ./scripts/
 | 组 | `deploy` 加入 `docker` |
 | SSH | `/home/deploy/.ssh/authorized_keys` 写入 `DEPLOY_PUBKEY` |
 | 目录 | `/opt/yunhan-deploy`、`/var/backups/yunhan` 归 `deploy:deploy` |
-| sudoers | `/etc/sudoers.d/yunhan-deploy`：仅 `nginx -t` 与 `systemctl reload nginx` |
+| sudoers | `/etc/sudoers.d/yunhan-deploy`：仅 `nginx -t`、`systemctl reload nginx` 与证书辅助脚本 `/usr/local/sbin/yunhan-setup-ssl` |
 | 其余 | Docker + compose、nginx、certbot、UFW 22/80/443、2G swap、certbot 续期钩子 |
 
 未传 `DEPLOY_PUBKEY` 时，手动写入公钥：
@@ -296,19 +299,16 @@ for k in ADMIN_JWT_SECRET SPAR_JWT_SECRET ORDERLY_JWT_SECRET; do
 done
 ```
 
-### 4. 签发证书并建立 nginx 符号链接（root，每域名一次）
+### 4. 证书与 nginx 站点符号链接（已自动化）
 
-```bash
-cd /opt/yunhan-deploy
-sudo ./scripts/setup-ssl.sh www.yunhanxx.com
-sudo ./scripts/setup-ssl.sh admin.yunhanxx.com
-sudo ./scripts/setup-ssl.sh spar.yunhanxx.com
-sudo ./scripts/setup-ssl.sh orderly.yunhanxx.com
-```
+`bootstrap.sh` 已安装 root 辅助脚本 `/usr/local/sbin/yunhan-setup-ssl` 并通过 sudoers 仅放行这一条命令。
+之后**无需再手工签证书**：`Deploy <app>` 部署前自动按需签发该应用域名并建立 nginx 符号链接；
+也可在 Actions 手动 Run **`Setup SSL`** 一次处理 `apps.conf` 中全部域名（幂等）。
+证书落在 `/etc/letsencrypt/live/<域名>/`，符号链接指向 `/opt/yunhan-deploy/nginx/...`。
 
-每个域名会得到 `/etc/letsencrypt/live/<域名>/`，并把
-`/etc/nginx/conf.d/<app>.conf`、`/etc/nginx/conf.d/00-default.conf`、`/etc/nginx/snippets/yunhan-ssl.conf`
-建为指向 `/opt/yunhan-deploy/nginx/...` 的符号链接。
+> 存量服务器（早于自动化改造）需以 root 一次性安装辅助脚本：
+> `cd /opt/yunhan-deploy && bash scripts/install-ssl-helper.sh`
+> 手工备用（自动化不可用时）：`sudo ./scripts/setup-ssl.sh <域名>` 或 `--all`。
 续期由 certbot.timer 自动完成（已带 reload nginx 的 deploy hook）。**域名未解析到本机前，签发必然失败**。
 
 ### 5. 配置 GitHub Secrets
@@ -501,9 +501,10 @@ ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP> 'id; docker ps >/dev/null && ec
 | 4 | `.github/workflows/deploy-<app>.yml` | 复制 `deploy-admin.yml`（双镜像）或 `deploy.yml`（单镜像）改名（`sed` 一行生成） |
 | 5 | `.env.example` + 服务器 `.env` | 补端口变量（如 `ORDERLY_WEB_PORT=10084`）与新应用密钥变量 |
 
-服务器侧只需 3 步（详见手册）：DNS 加 A 记录 → 在 Actions 手动 Run **`Deploy Global Config`**
-（同步新 `apps.conf` / `docker-compose.yml` / `nginx/conf.d/<app>.conf` / scripts 并 reload nginx）→ root 执行一次
-`./scripts/setup-ssl.sh <新域名>`（首次签证书 + 建 nginx 符号链接）→ 以 deploy 补 `.env`（含 `BACKUP_PG_DBS` / `BACKUP_UPLOAD_VOLUMES` 如适用）并手动触发新应用的 `Deploy` workflow。
+服务器侧不再需要登录 root（详见手册）：DNS 加 A 记录 → 以 deploy 补 `.env`（含 `BACKUP_PG_DBS` / `BACKUP_UPLOAD_VOLUMES` 如适用）
+→ Actions 手动 Run **`Deploy Global Config`**（同步新 `apps.conf` / `docker-compose.yml` / `nginx/conf.d/<app>.conf` / scripts 并 reload nginx）
+→ 触发新应用的 `Deploy` workflow（部署前自动签发新域名证书并挂载 nginx）。
+存量服务器若尚未装过证书辅助脚本，需以 root 执行一次 `bash scripts/install-ssl-helper.sh`。
 
 > yunhan-orderly 的完整上线顺序见 [docs/yunhan-orderly上线手册.md](docs/yunhan-orderly上线手册.md)。
 

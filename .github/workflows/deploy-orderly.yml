@@ -14,8 +14,9 @@ name: Deploy yunhan-orderly
 #
 # 数据库：orderly-api 以 YUNHAN_DATABASE__AUTO_MIGRATE=true 启动，版本化迁移（建表+种子+增量）
 #         在启动时自动执行；本 workflow 在部署前先幂等确保空库 ${ORDERLY_DB_NAME:-yunhan_orderly} 存在。
-# 首次上线顺序：先补服务器 .env（ORDERLY_JWT_SECRET 等）→ Deploy Global Config → root 签证书
-#         （scripts/setup-ssl.sh orderly.yunhanxx.com）→ 本 workflow。
+# 首次上线顺序：先补服务器 .env（ORDERLY_JWT_SECRET 等）→ Deploy Global Config →
+#         本 workflow（deploy.sh 会自动签发 orderly.yunhanxx.com 证书并挂载 nginx；
+#         存量服务器需先以 root 一次性安装 scripts/install-ssl-helper.sh）。
 on:
   workflow_dispatch:
     inputs:
