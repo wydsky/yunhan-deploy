@@ -93,7 +93,7 @@ cd /opt/yunhan-deploy && bash scripts/install-ssl-helper.sh
 
 GitHub → **Actions** → **Deploy yunhan-orderly** → **Run workflow**：
 
-- `ref`：orderly 源码分支（默认 `dev`；orderly 的活跃分支是 `dev`，上线稳定版本可填 `main` / `test` 或具体 commit）。
+- `ref`：orderly 源码分支（默认 `main`，**留空直接 Run 也走 `main`**；需要试其他分支时再填 `test` / `dev` 或具体 commit）。
 - 流程：
   1. 构建 `yunhan-orderly-api`、`yunhan-orderly-web` 并推送到 TCR（tag = 源码 commit 前 12 位）；
   2. `确保数据库存在`：调 `scripts/ensure-pg-db.sh "${ORDERLY_DB_NAME:-yunhan_orderly}"`（库不存在则创建空库）；

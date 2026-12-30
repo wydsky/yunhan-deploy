@@ -2,7 +2,7 @@ name: Deploy yunhan-orderly
 
 # 执行身份：以 deploy 用户 SSH 登录服务器（非 root），部署脚本不使用 sudo（仅 nginx -t / reload 走 sudoers 白名单）
 # 触发方式：仅手动触发（GitHub → Actions → 本 workflow → Run workflow）
-#   手动 workflow_dispatch → 可指定 yunhan-orderly 的 ref（main / test / dev / commit）
+#   手动 workflow_dispatch → 可直接 Run（ref 默认 main，留空也走 main）；也可指定 test / dev / commit
 #   推送到本仓库 main 不会自动构建/部署，避免改文档等无关提交误发版
 # 范围：本 workflow 只负责构建并推送该应用镜像 → 服务器侧 deploy.sh / selfcheck.sh（不再 rsync 仓库）；
 #       全局文件（nginx/ scripts/ docker-compose.yml apps.conf initdb 备份脚本）由 Deploy Global workflow 单独同步。
@@ -21,9 +21,9 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: 'yunhan-orderly 源码 ref（dev / main / test 或 commit）'
-        required: true
-        default: 'dev'
+        description: 'yunhan-orderly 源码 ref（留空即 main；可填 test / dev / commit）'
+        required: false
+        default: 'main'
 
 concurrency:
   group: deploy-yunhan-orderly
@@ -46,7 +46,7 @@ jobs:
       - name: 拉取 yunhan-orderly 源码
         id: meta
         env:
-          SOURCE_REF: ${{ inputs.ref || 'dev' }}
+          SOURCE_REF: ${{ inputs.ref || 'main' }}
           GITEE_USER: ${{ secrets.GITEE_USER }}
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
@@ -193,7 +193,7 @@ jobs:
           BUILD_RESULT: ${{ needs.build.result }}
           DEPLOY_RESULT: ${{ needs.deploy.result }}
           TAG: ${{ needs.build.outputs.tag }}
-          REF: ${{ inputs.ref }}
+          REF: ${{ inputs.ref || 'main' }}
           ACTOR: ${{ github.actor }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: bash scripts/ci/notify-wecom.sh
