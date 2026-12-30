@@ -137,7 +137,7 @@ docker exec yunhan-postgres psql -U yunhan -d yunhan_orderly -c 'select version,
 
 ## 演示数据：一键写入 / 一键清空 / 查看规模
 
-刚部署完库里只有基础账号、角色与菜单，没有任何业务单据。演示数据不用手工导 SQL，也不要登录服务器——直接走 Actions：
+刚部署完库里只有基础账号、角色与菜单，没有任何业务单据。演示数据由 **yunhan-orderly 仓库自己维护并随后端镜像发布**（生成器 `scripts/gen_orderly_demo_sql.py` → `backend/crates/yunhan-orderly/demo/*.sql` 编译期内嵌进二进制，命令 `/app/yunhan-api demo seed|clear|status`），本部署仓库不保存任何系统演示数据，也**不需要** `Deploy Global Config`。直接走 Actions 触发：
 
 GitHub → Actions → **Orderly 演示数据** → Run workflow → 选择 `action`：
 
@@ -158,9 +158,11 @@ GitHub → Actions → **Orderly 演示数据** → Run workflow → 选择 `act
 
 - 演示数据挂靠在 `DEMO-C001 ~ DEMO-C006` 客户与 `DEMO-P001 ~ DEMO-P008` 产品下；`clear` 会连同这些演示客户/产品/演示单据名下的业务记录（含演示过程中在页面上新增的订单、收款、跟进、对账等）一起删掉，但**不会动**其他客户、非演示订单以及系统账号/角色/菜单。
 - `seed` 与 `clear` 都在单个事务内执行，失败整体回滚；`seed` 内部先执行与 `clear` 相同的清理再写入，所以可以随便反复点。
-- 首次使用前确认：**Deploy yunhan-orderly** 已成功（完成建表迁移）、**Deploy Global Config** 已跑过（把 `scripts/orderly-demo-data.sh` 与 `scripts/sql/orderly-demo-*.sql` 同步到服务器）。
-- 也可在服务器手动执行（deploy 用户）：`bash scripts/orderly-demo-data.sh seed|clear|status`。
-- 修改演示数据内容：编辑本地 `scripts/tools/gen_orderly_demo_sql.py` → 运行 `python scripts/tools/gen_orderly_demo_sql.py` 重新生成 `scripts/sql/orderly-demo-*.sql` → 提交推送并跑一次 **Deploy Global Config**。
+- 前置：**Deploy yunhan-orderly** 已部署包含 `demo` 子命令的镜像版本（即合并 orderly 演示数据提交之后重新构建的镜像；旧镜像里没有该子命令，workflow 会报错提示先升级）。workflow 实际执行的就是 deploy 用户经 SSH 调：
+  `docker exec yunhan-orderly-api /app/yunhan-api demo <action>`（复用容器自身的 `DATABASE_URL`）。
+- 服务器手动同样命令（deploy 用户）：`docker exec yunhan-orderly-api /app/yunhan-api demo seed|clear|status`。
+- 演示数据仅支持 PostgreSQL（MySQL 会直接提示不支持）。
+- 修改演示数据内容：在 yunhan-orderly 仓库编辑 `scripts/gen_orderly_demo_sql.py` → 运行 `python3 scripts/gen_orderly_demo_sql.py` 重新生成 `backend/crates/yunhan-orderly/demo/orderly-demo-*.sql`（CI 有 `--check` 门禁，也可本地 `--check` 校验）→ 提交推送后重跑 **Deploy yunhan-orderly** 构建镜像。
 
 ## 回滚与后续升级
 
