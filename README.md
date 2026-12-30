@@ -43,8 +43,8 @@
 3. **本地自检**：提交前执行 `bash scripts/secret-scan.sh --history`，通过再 push。
 
 > **默认账号也是公开信息**：`initdb/postgres/sql/` 里的种子账号（`admin`、`work_admin`、`demo`）与默认口令
-> 随源码公开。首次部署后必须**立即修改全部初始账号口令**，并处理 `demo` 演示账号（改密或禁用）。
-> 详见 [docs/首次上线操作手册.md](docs/首次上线操作手册.md) 的「验证并改密码」一步。
+> `admin123` 随源码公开。当前所有部署系统均为**演示系统**，保留默认口令即可、无需改密；
+> 若后续某套系统要正式对外开放，请登录改密并在 `.env` 开启 `ENFORCE_INITIAL_PASSWORD_CHANGE=true`（详见 `docs/首次上线操作手册.md` 8.7）。
 
 ## 当前纳管
 
@@ -358,9 +358,9 @@ ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP> \
 - https://spar.yunhanxx.com
 - https://orderly.yunhanxx.com
 
-> 首次部署前还必须在服务器 `.env` 临时设置 `ENFORCE_INITIAL_PASSWORD_CHANGE=false`（否则 admin-api / spar-api / orderly-api 检测到管理员仍是初始口令 `admin123` 会拒绝启动）；部署成功并登录改掉全部初始口令后，**务必改回 `true` 并重新部署对应应用**，可用它验证改密已生效。完整步骤见 `docs/首次上线操作手册.md` 8.2 / 8.7。
+> 演示系统默认关闭初始口令校验：compose 中 `ENFORCE_INITIAL_PASSWORD_CHANGE` 默认 `false`（`.env.example` 也填 `false`），admin-api / spar-api / orderly-api 可直接以初始口令 `admin123` 启动，**无需改密**。若服务器旧 `.env` 中显式写过 `ENFORCE_INITIAL_PASSWORD_CHANGE=true`，改成 `false` 或删掉该行即可（见 `docs/首次上线操作手册.md` 8.2）。
 
-**首次启动生成的初始账号（务必第一时间改密）：**
+**初始账号（演示环境默认口令均为 `admin123`，无需修改即可登录）：**
 
 - yunhan-admin：`admin / admin123`
 - yunhan-spar：租户端 `work_admin / admin123`（租户编码 `default`）；平台端 `admin / admin123`（`/platform/login`）

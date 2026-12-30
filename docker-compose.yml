@@ -253,8 +253,8 @@ services:
       UPLOAD_DIR: /app/data/upload
       RUST_LOG: ${ADMIN_RUST_LOG:-info}
       TZ: ${TZ:-Asia/Shanghai}
-      # 生产默认拒绝「超级管理员仍用初始口令 admin123」启动；首次上线临时放行开关（见 .env.example）
-      YUNHAN_SECURITY__ENFORCE_INITIAL_PASSWORD_CHANGE: ${ENFORCE_INITIAL_PASSWORD_CHANGE:-true}
+      # 演示环境默认关闭「初始口令 admin123」启动校验（见 .env.example）；如需严格模式把 .env 的 ENFORCE_INITIAL_PASSWORD_CHANGE 设为 true 并先改密
+      YUNHAN_SECURITY__ENFORCE_INITIAL_PASSWORD_CHANGE: ${ENFORCE_INITIAL_PASSWORD_CHANGE:-false}
     volumes:
       # 与 admin-web 共享上传目录（web 侧只读挂载 /var/www/upload）
       - admin-upload:/app/data/upload
@@ -346,8 +346,8 @@ services:
       UPLOAD_DIR: /app/data/upload
       RUST_LOG: ${SPAR_RUST_LOG:-info}
       TZ: ${TZ:-Asia/Shanghai}
-      # 生产默认拒绝「超级管理员仍用初始口令 admin123」启动；首次上线临时放行开关（见 .env.example）
-      YUNHAN_SECURITY__ENFORCE_INITIAL_PASSWORD_CHANGE: ${ENFORCE_INITIAL_PASSWORD_CHANGE:-true}
+      # 演示环境默认关闭「初始口令 admin123」启动校验（见 .env.example）；如需严格模式把 .env 的 ENFORCE_INITIAL_PASSWORD_CHANGE 设为 true 并先改密
+      YUNHAN_SECURITY__ENFORCE_INITIAL_PASSWORD_CHANGE: ${ENFORCE_INITIAL_PASSWORD_CHANGE:-false}
       # 邮件 / 短信里的链接前缀（留空会用项目默认的 127.0.0.1，生产必须填）
       WEB_BASE_URL: ${SPAR_WEB_BASE_URL:-https://spar.yunhanxx.com}
       # 通知通道：留空 = 未配置（通知记为「已抑制」，不假装发送成功）
@@ -457,8 +457,8 @@ services:
       TZ: ${TZ:-Asia/Shanghai}
       # 启动时自动执行版本化迁移（空库建表+种子，存量库只跑增量）；失败则阻止启动、不会带旧表结构上线
       YUNHAN_DATABASE__AUTO_MIGRATE: "true"
-      # 生产默认拒绝「超级管理员仍用初始口令 admin123」启动；首次上线临时放行开关（见 .env.example）
-      YUNHAN_SECURITY__ENFORCE_INITIAL_PASSWORD_CHANGE: ${ENFORCE_INITIAL_PASSWORD_CHANGE:-true}
+      # 演示环境默认关闭「初始口令 admin123」启动校验（见 .env.example）；如需严格模式把 .env 的 ENFORCE_INITIAL_PASSWORD_CHANGE 设为 true 并先改密
+      YUNHAN_SECURITY__ENFORCE_INITIAL_PASSWORD_CHANGE: ${ENFORCE_INITIAL_PASSWORD_CHANGE:-false}
     volumes:
       - orderly-upload:/app/data/upload
     networks:

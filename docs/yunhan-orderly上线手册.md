@@ -55,8 +55,9 @@ grep '^ORDERLY_' .env
 - 备份变量：若你的 `.env` 曾经显式写过 `BACKUP_PG_DBS` / `BACKUP_UPLOAD_VOLUMES`，
   需把 `yunhan_orderly` 与 `yunhan-orderly-upload` 追加进去（`grep -E '^BACKUP_' .env` 确认）；
   没写过则使用 `scripts/backup.sh` 的默认值，已包含 orderly。
-- 若服务器之前把 `ENFORCE_INITIAL_PASSWORD_CHANGE` 改回了 `true`，**首次部署前先临时改成 `false`**
-  （原因见下方「首次启动的口令校验」），否则 orderly-api 检测到 `admin/admin123` 未改会拒绝启动。
+- **初始口令校验**：演示系统默认关闭（`docker-compose.yml` 里 `ENFORCE_INITIAL_PASSWORD_CHANGE` 默认 `false`，`.env.example` 也是 `false`），
+  **不用改密、也不用额外设置**；仅当服务器旧 `.env` 里显式写过 `ENFORCE_INITIAL_PASSWORD_CHANGE=true` 时，先改成 `false`（或删掉该行），
+  否则 orderly-api 检测到 `admin/admin123` 未改会拒绝启动。
 
 ## 第 2 步：推送本仓库并跑 `Deploy Global Config`
 
@@ -93,7 +94,7 @@ GitHub → **Actions** → **Deploy yunhan-orderly** → **Run workflow**：
 > 首次部署如果 `ensure-pg-db.sh` 报「服务器缺少该脚本」：说明第 2 步 `Deploy Global Config` 没跑或失败，回去跑完再重试。
 > 如果报 `CREATE DATABASE` 权限拒绝等：确认部署用户为 `deploy`，且 `yunhan-postgres` 在运行。
 
-## 第 5 步：首次登录 → 改密 → 恢复口令校验（重要）
+## 第 5 步：首次登录（演示环境保留默认口令，无需改密）
 
 初始账号（种子数据，默认口令 `admin123`，本仓库为 Public，属公开信息）：
 
@@ -102,12 +103,11 @@ GitHub → **Actions** → **Deploy yunhan-orderly** → **Run workflow**：
 | 租户端 https://orderly.yunhanxx.com | `admin` / `admin123` | 租户编码 `default`；另有 `demo` 演示账号（同口令） |
 | 平台端 https://orderly.yunhanxx.com/platform/login | `sys_admin` / `admin123` | 平台运营账号 |
 
-**部署成功后立刻做**（不要等）：
+**演示系统直接用上述账号登录即可，不需要改密码，也不用改 `ENFORCE_INITIAL_PASSWORD_CHANGE`。**
+最后一行 `.env` 保持 `ENFORCE_INITIAL_PASSWORD_CHANGE=false`（或不存在）即符合预期。
 
-1. 登录改掉 `admin`、`demo`、`sys_admin` 的口令（或禁用 `demo`）。
-2. 以 `deploy` 编辑 `/opt/yunhan-deploy/.env`：把 `ENFORCE_INITIAL_PASSWORD_CHANGE` 改回 `true`（或删掉该行，默认即 true）。
-3. 回到 Actions 重新 Run **Deploy yunhan-orderly**。能部署成功说明改密已生效；
-   若日志出现「超级管理员仍在使用初始化脚本中的默认口令…拒绝启动」，说明改密未生效，回到第 1 步重做。
+> 仅当这套系统以后要正式对外开放时：再登录改掉 `admin`、`demo`、`sys_admin` 的口令，把 `.env` 的
+> `ENFORCE_INITIAL_PASSWORD_CHANGE` 改成 `true`，重跑一次 **Deploy yunhan-orderly** 验证严格校验通过。
 
 ## 第 6 步：验证
 
@@ -141,7 +141,7 @@ docker exec yunhan-postgres psql -U yunhan -d yunhan_orderly -c 'select version,
 | `Deploy yunhan-orderly` 在「确保数据库存在」报缺少脚本 | 先跑 `Deploy Global Config` 同步 `scripts/ensure-pg-db.sh` |
 | `Deploy Global Config` 校验 compose 报 `ORDERLY_JWT_SECRET missing` | 第 1 步没在服务器 `.env` 生成 `ORDERLY_JWT_SECRET`，补上后重跑 |
 | 部署成功但页面 502 | 等容器 healthy；看 `docker logs yunhan-orderly-api`（迁移失败 / 口令校验 / 数据库连不上） |
-| 日志报「超级管理员仍在使用初始化脚本中的默认口令」 | `.env` 的 `ENFORCE_INITIAL_PASSWORD_CHANGE` 不是 `false`（首次部署前）或已改密未生效（改密后） |
+| 日志报「超级管理员仍在使用初始化脚本中的默认口令」 | 服务器 `.env` 显式设了 `ENFORCE_INITIAL_PASSWORD_CHANGE=true`；演示环境改成 `false`（或删掉该行）后重跑，无需改密 |
 | 日志报 `password authentication failed` / 找不到库 | 检查 `.env` 的 `ORDERLY_DB_NAME` 与 `ensure-pg-db.sh` 是否一致；库是否已创建 |
 | 4G 内存吃紧 / 想看实际水位 | 在服务器运行 `bash scripts/resource-report.sh`（容器占用与上限 + 宿主机内存/swap）；演示态 orderly-api 常驻约 40~90MB、容器硬顶 384MB，详见 `docs/服务器规划.md` 第 3 节 |
 | 登录时提示租户不存在 / 需要租户编码 | 默认租户编码为 `default`（种子数据）；`resolve_mode=auto` 时未绑定域名的租户需手动输入 |
