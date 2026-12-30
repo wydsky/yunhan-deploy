@@ -135,6 +135,33 @@ docker exec yunhan-postgres psql -U yunhan -d yunhan_orderly -c 'select version,
 
 页面验证：打开 https://orderly.yunhanxx.com → 登录（租户 `default`）→ 报价/订单等菜单可见。
 
+## 演示数据：一键写入 / 一键清空 / 查看规模
+
+刚部署完库里只有基础账号、角色与菜单，没有任何业务单据。演示数据不用手工导 SQL，也不要登录服务器——直接走 Actions：
+
+GitHub → Actions → **Orderly 演示数据** → Run workflow → 选择 `action`：
+
+| action | 作用 |
+|---|---|
+| `seed`（默认） | 写入/刷新演示数据：先清旧演示数据再写入，可重复执行，不会累积 |
+| `clear` | 一键清空全部演示数据，回到干净系统（基础账号、角色、菜单保留） |
+| `status` | 只读查看当前演示数据规模（各表数量 + 订单状态分布） |
+
+写入的数据（单据号统一 `DEMO-` 前缀，不占用 `biz_sequence`；日期相对执行当天生成，保证驾驶舱「本月」「临期交期」等卡片有数据）：
+
+- 客户 6 / 联系人 9 / 产品 8 / 报价 7（覆盖草稿、待审批、已发送、已接受、已转订单、已拒绝）
+- 订单 15（覆盖 10 待确认 ~ 80 已取消全部状态，含部分发货、已暂停、已取消、临近交期）
+- 订单明细 31 / 发货单 9 / 发票 7 / 收款单 14（含 1 张待核销）/ 回款计划 19（待收、部分收款、已收清、已逾期）
+- 对账单 2 / 期初应收 2 / 预警消息 5 / 审批实例 1（待老板审批）
+
+说明与边界：
+
+- 演示数据挂靠在 `DEMO-C001 ~ DEMO-C006` 客户与 `DEMO-P001 ~ DEMO-P008` 产品下；`clear` 会连同这些演示客户/产品/演示单据名下的业务记录（含演示过程中在页面上新增的订单、收款、跟进、对账等）一起删掉，但**不会动**其他客户、非演示订单以及系统账号/角色/菜单。
+- `seed` 与 `clear` 都在单个事务内执行，失败整体回滚；`seed` 内部先执行与 `clear` 相同的清理再写入，所以可以随便反复点。
+- 首次使用前确认：**Deploy yunhan-orderly** 已成功（完成建表迁移）、**Deploy Global Config** 已跑过（把 `scripts/orderly-demo-data.sh` 与 `scripts/sql/orderly-demo-*.sql` 同步到服务器）。
+- 也可在服务器手动执行（deploy 用户）：`bash scripts/orderly-demo-data.sh seed|clear|status`。
+- 修改演示数据内容：编辑本地 `scripts/tools/gen_orderly_demo_sql.py` → 运行 `python scripts/tools/gen_orderly_demo_sql.py` 重新生成 `scripts/sql/orderly-demo-*.sql` → 提交推送并跑一次 **Deploy Global Config**。
+
 ## 回滚与后续升级
 
 - 回滚：Actions → **Rollback** → `app` 填 `yunhan-orderly`，`tag` 留空 = 回上一版本。

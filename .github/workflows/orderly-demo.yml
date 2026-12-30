@@ -1,0 +1,102 @@
+name: Orderly 演示数据
+
+# 订单管家（yunhan-orderly）演示数据一键管理：写入 / 清空 / 查看规模
+# 触发方式：仅手动触发（GitHub → Actions → 本 workflow → Run workflow → 选择 action）
+#   - seed   ：写入（或刷新）演示数据。内部先清旧演示数据再写入，可重复执行，不会累积。
+#   - clear  ：一键清空全部演示数据（DEMO- 前缀客户/产品/单据及其挂靠的全部业务记录），
+#              非演示数据（手工录入的客户/订单、系统账号与角色等）不受影响。
+#   - status ：只读查看当前演示数据规模（各表数量 + 订单状态分布）。
+#
+# 数据范围：6 客户 / 9 联系人 / 8 产品 / 7 报价 / 15 订单（全状态覆盖）/ 发货 / 发票 / 收款 / 回款计划 /
+#           对账单 / 期初应收 / 预警 / 审批；单据号统一 DEMO- 前缀，不占用 biz_sequence；
+#           所有日期相对执行当天平移（保证驾驶舱「本月」「近 7 天交期」等卡片有数据）。
+# SQL 来源：scripts/sql/orderly-demo-{seed,clear,status}.sql（由 scripts/tools/gen_orderly_demo_sql.py 生成）。
+#
+# 前置：
+#   - 已通过 Deploy yunhan-orderly 完成首次部署（库已建、迁移已建表）
+#   - 服务器 scripts/ 已由 Deploy Global Config 同步到最近版本（含 orderly-demo-data.sh 与 scripts/sql/）
+#   - 执行身份：deploy 用户 SSH（非 root），直接 docker exec 共享 PostgreSQL 容器执行事务脚本
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: '操作（seed=写入/刷新演示数据，clear=清空全部演示数据，status=查看规模）'
+        required: true
+        default: 'seed'
+        type: choice
+        options:
+          - seed
+          - clear
+          - status
+
+concurrency:
+  group: orderly-demo
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  demo:
+    name: 演示数据（${{ inputs.action }}）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    steps:
+      - name: 配置 SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          set -euo pipefail
+          [ -n "${SSH_PRIVATE_KEY}" ] || { echo "缺少 secret: DEPLOY_SSH_KEY" >&2; exit 1; }
+          [ -n "${SSH_HOST}" ] || { echo "缺少 secret: DEPLOY_HOST" >&2; exit 1; }
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "${SSH_PRIVATE_KEY}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "${SSH_PORT:-22}" -H "${SSH_HOST}" >> ~/.ssh/known_hosts
+
+      - name: 执行演示数据脚本（服务器侧）
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+          ACTION: ${{ inputs.action }}
+        run: |
+          set -euo pipefail
+          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+            "cd /opt/yunhan-deploy && [ -f scripts/orderly-demo-data.sh ] || { echo '服务器缺少 scripts/orderly-demo-data.sh（及 scripts/sql/），请先运行 Deploy Global Config' >&2; exit 1; }; bash scripts/orderly-demo-data.sh '${ACTION}'"
+
+      - name: 结果说明
+        if: success()
+        env:
+          ACTION: ${{ inputs.action }}
+        run: |
+          case "${ACTION}" in
+            seed)  echo "演示数据已写入/刷新；打开 https://orderly.yunhanxx.com 即可看到数据（admin / admin123）" ;;
+            clear) echo "演示数据已清空；系统仅保留非演示数据与基础账号/角色" ;;
+            status) echo "以上为当前演示数据规模" ;;
+          esac
+
+  notify:
+    name: 推送执行结果（企业微信）
+    needs: [demo]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 检出部署仓库
+        uses: actions/checkout@v4
+
+      - name: 推送执行结果（成功失败都推）
+        continue-on-error: true
+        env:
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+          SCENE: 订单管家演示数据
+          TARGET: ${{ inputs.action }}
+          BUILD_LABEL: 执行
+          BUILD_RESULT: ${{ needs.demo.result }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash scripts/ci/notify-wecom.sh

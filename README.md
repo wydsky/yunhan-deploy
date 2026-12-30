@@ -11,6 +11,7 @@
 >    改本仓库 → push `main` → 到 GitHub Actions 手动触发对应 workflow，**禁止在服务器上手工改这些文件**。
 >    - 应用版本发布 → 对应应用的 `Deploy <app>` workflow（部署前自动签发/挂载该应用域名证书）
 >    - 证书/站点挂载单独检查或补签 → **`Setup SSL`** workflow（幂等；通常不需要单独点）
+>    - 订单管家演示数据（写入/刷新/清空/查看）→ **`Orderly 演示数据`** workflow（`seed` / `clear` / `status`）
 >    - 全局文件（`nginx/`、`scripts/`、`docker-compose.yml`、`apps.conf`、`initdb/`、备份脚本）→ 统一走 **`Deploy Global Config`** workflow（不随某个应用部署）
 > 4. **服务器上唯一允许的手工改动是 `/opt/yunhan-deploy/.env`**（环境变量 / 密钥），
 >    以 `deploy` 身份编辑，权限 `600`；所有 workflow 都不会覆盖它。
@@ -110,6 +111,7 @@
 │   ├── deploy-admin.yml           # yunhan-admin：构建 api + web 两个镜像并部署
 │   ├── deploy-spar.yml            # yunhan-spar：构建 api + web 两个镜像并部署
 │   ├── deploy-orderly.yml         # yunhan-orderly：构建 api + web 两个镜像并部署（部署前幂等建空库）
+│   ├── orderly-demo.yml           # yunhan-orderly 演示数据（手动）：seed 写入/刷新、clear 一键清空、status 查看规模
 │   ├── deploy-visit-counter.yml   # visit-counter：构建 Go 计数服务并部署
 │   ├── backup.yml                 # 定时（每天北京时间 03:30）/ 手动触发服务器全局备份（scripts/backup.sh）
 │   ├── sync-base.yml              # 手动：把官方基础镜像（postgres / redis / alpine）同步到 TCR（服务器只从 TCR 拉镜像）
@@ -148,6 +150,11 @@
 │   ├── global-apply.sh            # 全局配置应用与自检（Deploy Global 调用）：compose 语法 / nginx -t+reload / 已部署应用逐个 selfcheck
 │   ├── global-recover.sh          # 全局配置失败恢复：从 state/global-prev 还原 nginx/scripts/compose/apps.conf 并 reload
 │   ├── ensure-pg-db.sh            # 幂等确保共享 PG 中存在指定空库（orderly 等新应用首次上线前调用）
+│   ├── orderly-demo-data.sh       # 订单管家演示数据（deploy）：seed 写入/刷新、clear 清空、status 查看（事务脚本，幂等）
+│   ├── sql/                       # 演示数据 SQL（由 scripts/tools/gen_orderly_demo_sql.py 生成，勿手改）
+│   │   └── orderly-demo-{seed,clear,status}.sql
+│   ├── tools/
+│   │   └── gen_orderly_demo_sql.py # 订单管家演示数据 SQL 生成器（相对 CURRENT_DATE，DEMO- 前缀，不占单号序列）
 │   ├── deploy-visit-counter.sh    # visit-counter 部署（pull + up + healthz 自检，失败自动回滚）
 │   ├── resource-report.sh         # 资源水位巡检（只读）：宿主机内存/swap + 每容器占用/上限 + 容器状态
 │   ├── backup.sh                  # 全局备份（Backup workflow 调用）：PostgreSQL / Redis / 上传卷 / .env + 过期清理
@@ -346,6 +353,7 @@ ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP> \
 | `Deploy yunhan-admin` | 构建 `yunhan-admin-api` + `yunhan-admin-web`，启动 `admin-api` / `admin-web` + 共享 `postgres` / `redis` |
 | `Deploy yunhan-spar` | 构建 `yunhan-spar-api` + `yunhan-spar-web`，启动 `spar-api` / `spar-web` |
 | `Deploy yunhan-orderly` | 构建 `yunhan-orderly-api` + `yunhan-orderly-web`，启动 `orderly-api` / `orderly-web`（启动时自动迁移建表） |
+| `Orderly 演示数据` | 手动选择 `seed`（写入/刷新演示数据）/ `clear`（一键清空演示数据）/ `status`（查看规模），详见 `docs/yunhan-orderly上线手册.md`「演示数据」章节 |
 | `Deploy yunhan-web` | 静态站 |
 
 > 镜像仓库为腾讯云 TCR（命名空间 `yunhan`）。服务器拉取前由 `deploy.sh` 用 `.env` 的
@@ -365,6 +373,8 @@ ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP> \
 - yunhan-admin：`admin / admin123`
 - yunhan-spar：租户端 `work_admin / admin123`（租户编码 `default`）；平台端 `admin / admin123`（`/platform/login`）
 - yunhan-orderly：租户端 `admin / admin123`（租户编码 `default`，另有内置演示账号 `demo`）；平台端 `sys_admin / admin123`（`/platform/login`）
+
+> 订单管家演示数据：部署后库里默认没有业务单据。Actions → **`Orderly 演示数据`** → Run workflow → `seed` 写入（可反复刷新）/ `clear` 一键清空 / `status` 查看规模；数据全部带 `DEMO-` 前缀，日期随执行当天平移，清空不会动非演示数据与账号角色。
 
 ### 7. 禁用 root 登录（确认上一步成功后执行一次）
 
