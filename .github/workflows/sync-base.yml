@@ -12,7 +12,7 @@ on:
       images:
         description: '要同步的官方镜像（空格分隔，name:tag；留空用默认）'
         required: false
-        default: 'postgres:17-alpine redis:7-alpine alpine:3.20'
+        default: 'postgres:17-alpine redis:7-alpine alpine:3.20 tdengine/tdengine:3.3.6.0 python:3.13-slim'
 
 concurrency:
   group: sync-base-images
@@ -39,7 +39,7 @@ jobs:
 
       - name: 拉取官方镜像 → 改标签 → 推送到 TCR
         env:
-          IMAGES: ${{ inputs.images || 'postgres:17-alpine redis:7-alpine alpine:3.20' }}
+          IMAGES: ${{ inputs.images || 'postgres:17-alpine redis:7-alpine alpine:3.20 tdengine/tdengine:3.3.6.0 python:3.13-slim' }}
           DEST: ccr.ccs.tencentyun.com/yunhan
         run: |
           set -euo pipefail
@@ -54,8 +54,13 @@ jobs:
             if [ -z "$name" ] || [ -z "$tag" ] || [ "$name" = "$tag" ]; then
               echo "!! 非法镜像规格（需 name:tag）：${spec}" >&2; exit 1
             fi
-            src="docker.io/library/${name}:${tag}"
-            dst="${DEST}/${name}:${tag}"
+            if [[ "$name" == */* ]]; then
+              src="docker.io/${name}:${tag}"
+              dst="${DEST}/${name##*/}:${tag}"
+            else
+              src="docker.io/library/${name}:${tag}"
+              dst="${DEST}/${name}:${tag}"
+            fi
             echo "==> 同步 ${src} -> ${dst}"
             for attempt in 1 2 3; do
               if docker pull --platform linux/amd64 "${src}"; then break; fi

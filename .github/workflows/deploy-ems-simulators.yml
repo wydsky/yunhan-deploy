@@ -1,0 +1,154 @@
+name: Deploy EMS Simulators
+
+# 构建 yunhan-ems-simulator 镜像并部署两个体验场景的 Web 操作台容器
+#   sim-farm -> farm-sim.yunhanxx.com（养殖场能耗管理）
+#   sim-pge  -> pge-sim.yunhanxx.com（光储充零碳园区）
+# 两个容器共用同一镜像，靠 compose 环境变量区分场景 / 项目 / 网关 / 端口。
+# 触发：仅手动（GitHub → Actions → 本 workflow → Run workflow）。
+# 镜像：ccr.ccs.tencentyun.com/yunhan/yunhan-ems-simulator:<commit SHA 12位>
+#       Dockerfile 位于 apps/yunhan-ems-simulator/Dockerfile（由本仓库维护，随构建上下文拷贝）。
+#
+# 首次上线顺序：先 Deploy yunhan-ems + scripts/ems-seed.sh 导入两场景（得到 project_id
+#         回填到服务器 .env）→ 再跑本 workflow 部署模拟器。
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'yunhan-ems-simulator 源码 ref（main / test / dev 或 commit）'
+        required: false
+        default: 'main'
+
+concurrency:
+  group: deploy-ems-simulators
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: 构建模拟器镜像
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: 检出部署仓库
+        uses: actions/checkout@v4
+
+      - name: 拉取 yunhan-ems-simulator 源码并准备构建上下文
+        id: meta
+        env:
+          SOURCE_REF: ${{ inputs.ref || 'main' }}
+          GITEE_USER: ${{ secrets.GITEE_USER }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          set -euo pipefail
+          bash scripts/ci/clone-gitee.sh yunhan-ems-simulator "${SOURCE_REF}" src
+          TAG="$(git -C src rev-parse --short=12 HEAD)"
+          rm -rf src/.git
+          cp apps/yunhan-ems-simulator/entrypoint.sh src/entrypoint.sh
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "registry=ccr.ccs.tencentyun.com/yunhan" >> "$GITHUB_OUTPUT"
+          echo "构建镜像：ccr.ccs.tencentyun.com/yunhan/yunhan-ems-simulator:${TAG}"
+
+      - name: 登录腾讯云 TCR（ccr.ccs.tencentyun.com）
+        env:
+          TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
+          TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [ -n "${TCR_USERNAME}" ] || { echo "缺少 secret: TCR_USERNAME" >&2; exit 1; }
+          [ -n "${TCR_PASSWORD}" ] || { echo "缺少 secret: TCR_PASSWORD" >&2; exit 1; }
+          printf '%s' "${TCR_PASSWORD}" | docker login ccr.ccs.tencentyun.com -u "${TCR_USERNAME}" --password-stdin
+
+      - name: 构建并推送镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: ./src
+          file: ./apps/yunhan-ems-simulator/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.registry }}/yunhan-ems-simulator:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha,scope=yunhan-ems-simulator
+          cache-to: type=gha,mode=max,scope=yunhan-ems-simulator,ignore-error=true
+          labels: |
+            org.opencontainers.image.revision=${{ steps.meta.outputs.tag }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+  deploy:
+    name: 部署到服务器
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    steps:
+      - name: 配置 SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          set -euo pipefail
+          [ -n "${SSH_PRIVATE_KEY}" ] || { echo "缺少 secret: DEPLOY_SSH_KEY" >&2; exit 1; }
+          [ -n "${SSH_HOST}" ] || { echo "缺少 secret: DEPLOY_HOST" >&2; exit 1; }
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "${SSH_PRIVATE_KEY}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "${SSH_PORT:-22}" -H "${SSH_HOST}" >> ~/.ssh/known_hosts
+
+      - name: 部署养殖场模拟器（yunhan-farm-sim）
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+            "cd /opt/yunhan-deploy && bash scripts/deploy.sh yunhan-farm-sim ${TAG}"
+
+      - name: 部署光储充模拟器（yunhan-pge-sim）
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+            "cd /opt/yunhan-deploy && bash scripts/deploy.sh yunhan-pge-sim ${TAG}"
+
+      - name: 部署后自检（两个模拟器）
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+            "cd /opt/yunhan-deploy && bash scripts/selfcheck.sh yunhan-farm-sim ${TAG} && bash scripts/selfcheck.sh yunhan-pge-sim ${TAG}"
+
+  notify:
+    name: 推送构建结果（企业微信）
+    needs: [build, deploy]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 检出部署仓库
+        uses: actions/checkout@v4
+
+      - name: 推送构建/部署结果（成功失败都推）
+        continue-on-error: true
+        env:
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+          SCENE: 构建部署
+          TARGET: yunhan-ems-simulators
+          BUILD_RESULT: ${{ needs.build.result }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+          TAG: ${{ needs.build.outputs.tag }}
+          REF: ${{ inputs.ref || 'main' }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash scripts/ci/notify-wecom.sh

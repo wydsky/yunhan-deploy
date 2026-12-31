@@ -1,0 +1,199 @@
+name: Deploy yunhan-ems
+
+# 执行身份：以 deploy 用户 SSH 登录服务器（非 root），部署脚本不使用 sudo（仅 nginx -t / reload 走 sudoers 白名单）
+# 触发方式：仅手动触发（GitHub → Actions → 本 workflow → Run workflow）
+#   手动 workflow_dispatch → 可直接 Run（ref 默认 main，留空也走 main）；也可指定 test / dev / commit
+#   推送到本仓库 main 不会自动构建/部署，避免改文档等无关提交误发版
+# 范围：本 workflow 只负责构建并推送该应用镜像 → 服务器侧 deploy.sh / selfcheck.sh（不再 rsync 仓库）；
+#       全局文件（nginx/ scripts/ docker-compose.yml apps.conf initdb 备份脚本）由 Deploy Global workflow 单独同步。
+#
+# 镜像：ccr.ccs.tencentyun.com/yunhan/yunhan-ems-api:<commit SHA 12位>
+#       ccr.ccs.tencentyun.com/yunhan/yunhan-ems-web:<commit SHA 12位>
+# 构建用源仓库自带的 deploy/Dockerfile.backend / deploy/Dockerfile.frontend。
+# 推送到腾讯云 TCR（个人版，命名空间 yunhan）；需 GitHub Secrets：TCR_USERNAME / TCR_PASSWORD。
+#
+# 数据库：ems-api 复用共享 PostgreSQL 的 yunhan_ems 库；本 workflow 在部署前
+#         先幂等建库并导入 EMS 的 3 个 PG SQL（见 scripts/ensure-ems-db.sh）。
+# 首次上线顺序：先补服务器 .env（EMS_JWT_SECRET / EMS_CHANNEL_SECRET / EMS_KEY_WRAP_SECRET 等）→ Deploy Global Config →
+#         本 workflow（deploy.sh 会自动签发 ems.yunhanxx.com 证书并挂载 nginx；
+#         存量服务器需先以 root 一次性安装 scripts/install-ssl-helper.sh）。
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'yunhan-ems 源码 ref（留空即 main；可填 test / dev / commit）'
+        required: false
+        default: 'main'
+
+concurrency:
+  group: deploy-yunhan-ems
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: 构建镜像（api + web）
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: 检出部署仓库
+        uses: actions/checkout@v4
+
+      - name: 拉取 yunhan-ems 源码
+        id: meta
+        env:
+          SOURCE_REF: ${{ inputs.ref || 'main' }}
+          GITEE_USER: ${{ secrets.GITEE_USER }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          set -euo pipefail
+          bash scripts/ci/clone-gitee.sh yunhan-ems "${SOURCE_REF}" src
+          TAG="$(git -C src rev-parse --short=12 HEAD)"
+          rm -rf src/.git
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "registry=ccr.ccs.tencentyun.com/yunhan" >> "$GITHUB_OUTPUT"
+          echo "构建镜像：ccr.ccs.tencentyun.com/yunhan/yunhan-ems-{api,web}:${TAG}"
+
+      - name: 登录腾讯云 TCR（ccr.ccs.tencentyun.com）
+        env:
+          TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
+          TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [ -n "${TCR_USERNAME}" ] || { echo "缺少 secret: TCR_USERNAME（TCR 控制台「访问凭证」的用户名）" >&2; exit 1; }
+          [ -n "${TCR_PASSWORD}" ] || { echo "缺少 secret: TCR_PASSWORD（TCR 控制台「访问凭证」的密码）" >&2; exit 1; }
+          printf '%s' "${TCR_PASSWORD}" | docker login ccr.ccs.tencentyun.com -u "${TCR_USERNAME}" --password-stdin
+
+      - name: 准备 Buildx（启用 GHA 构建缓存）
+        uses: docker/setup-buildx-action@v3
+
+      - name: 构建并推送后端镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: ./src
+          file: ./src/deploy/Dockerfile.backend
+          push: true
+          tags: ${{ steps.meta.outputs.registry }}/yunhan-ems-api:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha,scope=yunhan-ems-api
+          cache-to: type=gha,mode=max,scope=yunhan-ems-api,ignore-error=true
+          labels: |
+            org.opencontainers.image.revision=${{ steps.meta.outputs.tag }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+      - name: 构建并推送前端镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: ./src
+          file: ./src/deploy/Dockerfile.frontend
+          push: true
+          tags: ${{ steps.meta.outputs.registry }}/yunhan-ems-web:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha,scope=yunhan-ems-web
+          cache-to: type=gha,mode=max,scope=yunhan-ems-web,ignore-error=true
+          labels: |
+            org.opencontainers.image.revision=${{ steps.meta.outputs.tag }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+  deploy:
+    name: 部署到服务器
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    steps:
+      - name: 配置 SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          set -euo pipefail
+          [ -n "${SSH_PRIVATE_KEY}" ] || { echo "缺少 secret: DEPLOY_SSH_KEY" >&2; exit 1; }
+          [ -n "${SSH_HOST}" ] || { echo "缺少 secret: DEPLOY_HOST" >&2; exit 1; }
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "${SSH_PRIVATE_KEY}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "${SSH_PORT:-22}" -H "${SSH_HOST}" >> ~/.ssh/known_hosts
+
+      - name: 确保 EMS 数据库与 schema 就绪（首次部署建库并导入 PG SQL）
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+        run: |
+          set -euo pipefail
+          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+            'cd /opt/yunhan-deploy && [ -f scripts/ensure-ems-db.sh ] || { echo "服务器缺少 scripts/ensure-ems-db.sh，请先运行 Deploy Global Config" >&2; exit 1; }; (set -a; . ./.env; set +a; bash scripts/ensure-ems-db.sh)'
+
+      - name: 执行部署脚本（服务器侧健康自检 + 失败自动回滚容器）
+        id: deploy
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+            "cd /opt/yunhan-deploy && bash scripts/deploy.sh yunhan-ems ${TAG}"
+
+      - name: 部署后自检（版本 / 容器健康 / 直连与 HTTPS 可访问）
+        id: verify
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+            "cd /opt/yunhan-deploy && bash scripts/selfcheck.sh yunhan-ems ${TAG}"
+
+      - name: 自检失败 → 自动回滚到上一版本
+        if: failure() && steps.verify.outcome == 'failure'
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+        run: |
+          set -euo pipefail
+          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+            "cd /opt/yunhan-deploy && bash scripts/rollback.sh yunhan-ems"
+
+      - name: 部署步骤失败兜底恢复（确保回到上一成功版本）
+        if: failure() && steps.deploy.outcome == 'failure'
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+        run: |
+          set -euo pipefail
+          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+            "cd /opt/yunhan-deploy && bash scripts/recover.sh yunhan-ems"
+
+  notify:
+    name: 推送构建结果（企业微信）
+    needs: [build, deploy]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 检出部署仓库
+        uses: actions/checkout@v4
+
+      - name: 推送构建/部署结果（成功失败都推）
+        continue-on-error: true
+        env:
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+          SCENE: 构建部署
+          TARGET: yunhan-ems
+          BUILD_RESULT: ${{ needs.build.result }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+          TAG: ${{ needs.build.outputs.tag }}
+          REF: ${{ inputs.ref || 'main' }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash scripts/ci/notify-wecom.sh

@@ -56,22 +56,29 @@
 | yunhan-admin | `yunhaninfo/yunhan-admin` | https://admin.yunhanxx.com | 127.0.0.1:10081 | `admin-api` + `admin-web` | `yunhan_admin` |
 | yunhan-spar | `yunhaninfo/yunhan-spar` | https://spar.yunhanxx.com | 127.0.0.1:10082 | `spar-api` + `spar-web` | `yunhan_spar` |
 | yunhan-orderly | `yunhaninfo/yunhan-orderly` | https://orderly.yunhanxx.com | 127.0.0.1:10084 | `orderly-api` + `orderly-web` | `yunhan_orderly` |
+| yunhan-ems | `yunhaninfo/yunhan-ems` | https://ems.yunhanxx.com | 127.0.0.1:10085 | `ems-api` + `ems-web` | `yunhan_ems`（共享 PG）+ TDengine |
+| yunhan-farm-sim | `yunhaninfo/yunhan-ems-simulator` | https://farm-sim.yunhanxx.com | 127.0.0.1:10086 | `sim-farm` | — |
+| yunhan-pge-sim | `yunhaninfo/yunhan-ems-simulator` | https://pge-sim.yunhanxx.com | 127.0.0.1:10087 | `sim-pge` | — |
 
 > 另有 `visit-counter`（Go 单二进制，127.0.0.1:10083，被 `yunhan-web` 站点 `/api/visit` 反代）提供官网访问量计数，见 `visit-counter/` 与 `Deploy visit-counter` workflow。
 
 共享基础设施（同一台 4C4G 服务器）：
 
-- **PostgreSQL 17**：`127.0.0.1:15432`，一实例三库（`yunhan_admin` / `yunhan_spar` / `yunhan_orderly`；orderly 的表结构与种子由服务启动时自动迁移）
-- **Redis 7**：`127.0.0.1:16379`，admin 用 db 0、spar 用 db 1、官网访问计数用 db 2、orderly 用 db 3
+- **PostgreSQL 17**：`127.0.0.1:15432`，一实例四库（`yunhan_admin` / `yunhan_spar` / `yunhan_orderly` / `yunhan_ems`；EMS 库由 `scripts/ensure-ems-db.sh` 幂等建库并导入 PG SQL）
+- **Redis 7**：`127.0.0.1:16379`，admin 用 db 0、spar 用 db 1、官网访问计数用 db 2、orderly 用 db 3、ems 用 db 4
+- **TDengine 3**：`127.0.0.1:16041`，EMS 时序库（仅 EMS 使用，一次性 `tdengine-init` 建库建账号）
 
 ```
 公网 80/443 ──▶ 宿主机 nginx（TLS 终结、HSTS、ACME、301）
                     ├─ www.yunhanxx.com     → 127.0.0.1:10080  yunhan-web（静态）
                     ├─ admin.yunhanxx.com   → 127.0.0.1:10081  admin-web(Nginx)   ─/api/→ admin-api:8080
                     ├─ spar.yunhanxx.com    → 127.0.0.1:10082  spar-web(Nginx)    ─/api/→ spar-api:8080
-                    └─ orderly.yunhanxx.com → 127.0.0.1:10084  orderly-web(Nginx) ─/api/→ orderly-api:8080
+                    ├─ orderly.yunhanxx.com → 127.0.0.1:10084  orderly-web(Nginx) ─/api/→ orderly-api:8080
+                    ├─ ems.yunhanxx.com     → 127.0.0.1:10085  ems-web(Nginx)     ─/api/→ ems-api:8090
+                    ├─ farm-sim.yunhanxx.com→ 127.0.0.1:10086  sim-farm(模拟器 Web)
+                    └─ pge-sim.yunhanxx.com → 127.0.0.1:10087  sim-pge(模拟器 Web)
                                                                               │
-                                            yunhan-net（容器内网） ◀──────────┴── postgres / redis
+                                            yunhan-net（容器内网） ◀──────────┴── postgres / redis / tdengine
 ```
 
 > admin / spar / orderly 的镜像直接复用各自源码仓库里的 `deploy/Dockerfile.backend` 与

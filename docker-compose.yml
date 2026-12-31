@@ -64,6 +64,12 @@ volumes:
     name: yunhan-spar-upload
   orderly-upload:
     name: yunhan-orderly-upload
+  ems-upload:
+    name: yunhan-ems-upload
+  tdengine-data:
+    name: yunhan-ems-tdengine-data
+  tdengine-log:
+    name: yunhan-ems-tdengine-log
 
 services:
   # ===========================================================================
@@ -121,6 +127,7 @@ services:
       ADMIN_DB_NAME: ${ADMIN_DB_NAME:-yunhan_admin}
       SPAR_DB_NAME: ${SPAR_DB_NAME:-yunhan_spar}
       ORDERLY_DB_NAME: ${ORDERLY_DB_NAME:-yunhan_orderly}
+      EMS_DB_NAME: ${EMS_DB_NAME:-yunhan_ems}
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
       - postgres-data:/var/lib/postgresql/data
@@ -507,4 +514,241 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+    logging: *default-logging
+
+  # ===========================================================================
+  # tdengine —— 云瀚 EMS 时序数据库（PRD 3.13.3，仅内网 127.0.0.1:16041）
+  #   EMS 后端与模拟器的实时上报、历史时序、策略判定都落在它上面；
+  #   基础镜像从 TCR 拉（Sync Base Images 同步 tdengine/tdengine:3.3.6.0）。
+  # ===========================================================================
+  tdengine:
+    image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/tdengine:3.3.6.0
+    container_name: yunhan-ems-tdengine
+    mem_limit: ${TDENGINE_MEM_LIMIT:-768m}
+    cpus: 1.0
+    pids_limit: 400
+    restart: unless-stopped
+    environment:
+      TAOS_FQDN: tdengine
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - tdengine-data:/var/lib/taos
+      - tdengine-log:/var/log/taos
+    ports:
+      - "127.0.0.1:${TDENGINE_REST_PORT:-16041}:6041"
+    networks:
+      - yunhan-net
+    healthcheck:
+      test: ["CMD-SHELL", "taos -s 'show databases;' >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 40s
+    logging: *default-logging
+
+  # tdengine-init —— 一次性建时序库 + 业务账号（backend 只自动建超级表，无建库/建账号权限）
+  tdengine-init:
+    image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/tdengine:3.3.6.0
+    container_name: yunhan-ems-tdengine-init
+    <<: *res-init
+    restart: "no"
+    depends_on:
+      tdengine:
+        condition: service_healthy
+    environment:
+      TAOS_ROOT_PASSWORD: ${TSDB_ROOT_PASSWORD:-taosdata}
+      TSDB_DATABASE: ${EMS_TSDB_DATABASE:-yunhan_ems}
+      TSDB_USERNAME: ${EMS_TSDB_USERNAME:-yunhan_ems}
+      TSDB_PASSWORD: ${EMS_TSDB_PASSWORD:-Yunhan_ems_2026}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        sql() {
+          curl -sS -u "root:$$TAOS_ROOT_PASSWORD" --data-binary "$$1" http://tdengine:6041/rest/sql
+        }
+        echo "[tdengine-init] 建库 $$TSDB_DATABASE"
+        sql "CREATE DATABASE IF NOT EXISTS $$TSDB_DATABASE KEEP 1095 DURATION 10 PRECISION 'ms'" | grep -q '"code":0'
+        echo "[tdengine-init] 建账号 $$TSDB_USERNAME"
+        out=$$(sql "CREATE USER $$TSDB_USERNAME PASS '$$TSDB_PASSWORD'")
+        echo "$$out" | grep -Eq '"code":(0|848)'
+        out=$$(curl -sS -u "$$TSDB_USERNAME:$$TSDB_PASSWORD" --data-binary "SHOW DATABASES" http://tdengine:6041/rest/sql)
+        echo "$$out" | grep -q '"code":0'
+        echo "[tdengine-init] 完成"
+    networks:
+      - yunhan-net
+    logging: *default-logging
+
+  # ===========================================================================
+  # yunhan-ems —— 智慧能源管理系统（复用共享 PostgreSQL 新库 yunhan_ems + db4 + TDengine）
+  #   ems-web(Nginx:80 -> 127.0.0.1:10085) --/api/--> ems-api(Rust:8090)
+  #   ems-api 复用源仓库 deploy/Dockerfile.backend（musl 静态二进制），
+  #   ems-web 复用源仓库 deploy/Dockerfile.frontend（自带 /api/ 与 /ws/ 反代）。
+  # ===========================================================================
+  ems-upload-init:
+    image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/alpine:3.20
+    container_name: yunhan-ems-upload-init
+    <<: *res-init
+    user: "0:0"
+    restart: "no"
+    command:
+      - sh
+      - -c
+      - "mkdir -p /app/data/upload && chown -R 10001:10001 /app/data/upload && chmod 0755 /app/data/upload"
+    volumes:
+      - ems-upload:/app/data/upload
+    networks: []
+    logging: *default-logging
+
+  ems-api:
+    image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-ems-api:${IMAGE_TAG:?IMAGE_TAG 未设置（deploy.sh 会传入）}
+    container_name: yunhan-ems-api
+    <<: *res-api
+    restart: unless-stopped
+    environment:
+      SERVER_HOST: 0.0.0.0
+      SERVER_PORT: 8090
+      YUNHAN_ENV: prod
+      YUNHAN_DATABASE__DRIVER: postgresql
+      YUNHAN_DATABASE__URL: postgres://${POSTGRES_USER:-yunhan}:${POSTGRES_PASSWORD}@postgres:5432/${EMS_DB_NAME:-yunhan_ems}
+      YUNHAN_REDIS__URL: redis://:${REDIS_PASSWORD}@redis:6379/4
+      YUNHAN_EMS__TSDB__ENABLED: "true"
+      YUNHAN_EMS__TSDB__URL: http://tdengine:6041
+      YUNHAN_EMS__TSDB__DATABASE: ${EMS_TSDB_DATABASE:-yunhan_ems}
+      YUNHAN_EMS__TSDB__USERNAME: ${EMS_TSDB_USERNAME:-yunhan_ems}
+      YUNHAN_EMS__TSDB__PASSWORD: ${EMS_TSDB_PASSWORD:-Yunhan_ems_2026}
+      YUNHAN_EMS__CHANNEL_SECRET: ${EMS_CHANNEL_SECRET:?未设置 EMS_CHANNEL_SECRET（openssl rand -hex 32）}
+      YUNHAN_EMS__KEY_WRAP_SECRET: ${EMS_KEY_WRAP_SECRET:?未设置 EMS_KEY_WRAP_SECRET（openssl rand -hex 32，与 CHANNEL_SECRET 不同）}
+      YUNHAN_EMS__DEPLOYMENT_MODE: ${EMS_DEPLOYMENT_MODE:-saas}
+      JWT_SECRET: ${EMS_JWT_SECRET:?未设置 EMS_JWT_SECRET（openssl rand -hex 32）}
+      JWT_EXPIRE_MINUTES: ${EMS_JWT_EXPIRE_MINUTES:-720}
+      CAPTCHA_ENABLED: ${EMS_CAPTCHA_ENABLED:-false}
+      CORS_ALLOWED_ORIGINS: ${EMS_CORS_ALLOWED_ORIGINS:-https://ems.yunhanxx.com}
+      UPLOAD_DIR: /app/data/upload
+      RUST_LOG: ${EMS_RUST_LOG:-info}
+      TZ: ${TZ:-Asia/Shanghai}
+      # 演示环境默认关闭「初始口令 admin123」启动校验；正式开放前改密并设为 true
+      YUNHAN_SECURITY__ENFORCE_INITIAL_PASSWORD_CHANGE: ${ENFORCE_INITIAL_PASSWORD_CHANGE:-false}
+    volumes:
+      - ems-upload:/app/data/upload
+    networks:
+      - yunhan-net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      tdengine-init:
+        condition: service_completed_successfully
+      ems-upload-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8090/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    logging: *default-logging
+
+  ems-web:
+    image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-ems-web:${IMAGE_TAG:?IMAGE_TAG 未设置（deploy.sh 会传入）}
+    container_name: yunhan-ems-web
+    <<: *res-web
+    restart: unless-stopped
+    environment:
+      BACKEND_UPSTREAM: ems-api:8090
+      CLIENT_MAX_BODY_SIZE: 20m
+      PROXY_READ_TIMEOUT: 300s
+      PROXY_SEND_TIMEOUT: 300s
+      GZIP_LEVEL: 6
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "127.0.0.1:${EMS_WEB_PORT:-10085}:80"
+    volumes:
+      - ems-upload:/var/www/upload:ro
+    networks:
+      - yunhan-net
+    depends_on:
+      ems-api:
+        condition: service_healthy
+      ems-upload-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging: *default-logging
+
+  # ===========================================================================
+  # 两个体验场景的模拟器 Web 操作台（headless，--auto-connect 对接 EMS）
+  #   共用同一镜像 yunhan-ems-simulator，靠环境变量区分场景 / 项目 / 网关 / 端口；
+  #   容器入口 apps/yunhan-ems-simulator/entrypoint.sh 把环境变量拼成 ems-sim web 参数。
+  #   --ems 走内网 http://ems-web:80（反代 /api/ 与 /ws/ 到 ems-api），不经公网。
+  # ===========================================================================
+  sim-farm:
+    image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-ems-simulator:${IMAGE_TAG:?IMAGE_TAG 未设置（deploy.sh 会传入）}
+    container_name: yunhan-farm-sim
+    <<: *res-api
+    restart: unless-stopped
+    environment:
+      SIM_BIND: 0.0.0.0:80
+      SIM_WEB_USER: ${SIM_WEB_USER:-admin}
+      SIM_WEB_PASSWORD: ${SIM_WEB_PASSWORD:-admin123}
+      SIM_SCENARIO: templates/scenarios/demo_farm_energy.yaml
+      SIM_GATEWAY_ID: LC-EGW-FARM-01
+      SIM_EMS: http://ems-web:80
+      SIM_USERNAME: ${EMS_SEED_USER:-admin}
+      SIM_PASSWORD: ${EMS_SEED_PASSWORD:-admin123}
+      SIM_TENANT_ID: "1"
+      SIM_PROJECT_ID: ${EMS_FARM_PROJECT_ID:-101}
+      SIM_EXTRA: "--auto-connect --speed 1 --watch-sse"
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "127.0.0.1:${FARM_SIM_PORT:-10086}:80"
+    networks:
+      - yunhan-net
+    depends_on:
+      ems-web:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/login || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging: *default-logging
+
+  sim-pge:
+    image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-ems-simulator:${IMAGE_TAG:?IMAGE_TAG 未设置（deploy.sh 会传入）}
+    container_name: yunhan-pge-sim
+    <<: *res-api
+    restart: unless-stopped
+    environment:
+      SIM_BIND: 0.0.0.0:80
+      SIM_WEB_USER: ${SIM_WEB_USER:-admin}
+      SIM_WEB_PASSWORD: ${SIM_WEB_PASSWORD:-admin123}
+      SIM_SCENARIO: templates/scenarios/demo_pv_ess_ev_park.yaml
+      SIM_GATEWAY_ID: LC-EGW-PGE-01
+      SIM_EMS: http://ems-web:80
+      SIM_USERNAME: ${EMS_SEED_USER:-admin}
+      SIM_PASSWORD: ${EMS_SEED_PASSWORD:-admin123}
+      SIM_TENANT_ID: "1"
+      SIM_PROJECT_ID: ${EMS_PGE_PROJECT_ID:-102}
+      SIM_EXTRA: "--auto-connect --speed 1 --watch-sse"
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "127.0.0.1:${PGE_SIM_PORT:-10087}:80"
+    networks:
+      - yunhan-net
+    depends_on:
+      ems-web:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/login || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     logging: *default-logging
