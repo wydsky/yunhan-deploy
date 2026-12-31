@@ -14,9 +14,12 @@ name: Deploy yunhan-ems
 #
 # 数据库：ems-api 复用共享 PostgreSQL 的 yunhan_ems 库；本 workflow 在部署前
 #         先幂等建库并导入 EMS 的 3 个 PG SQL（见 scripts/ensure-ems-db.sh）。
+# 场景脚本：构建阶段把 yunhan-ems 的 deploy/demo 打包为 artifact，部署阶段同步到服务器
+#         /opt/yunhan-deploy/state/ems-src/deploy/demo（deploy 用户可写，无需手工检出源码），
+#         供 scripts/ems-seed.sh（Actions「EMS 场景导入」或服务器手动）挂载。
 # 首次上线顺序：先补服务器 .env（EMS_JWT_SECRET / EMS_CHANNEL_SECRET / EMS_KEY_WRAP_SECRET 等）→ Deploy Global Config →
 #         本 workflow（deploy.sh 会自动签发 ems.yunhanxx.com 证书并挂载 nginx；
-#         存量服务器需先以 root 一次性安装 scripts/install-ssl-helper.sh）。
+#         存量服务器需先以 root 一次性安装 scripts/install-ssl-helper.sh）→ EMS 场景导入 → Deploy EMS Simulators。
 on:
   workflow_dispatch:
     inputs:
@@ -57,6 +60,19 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "registry=ccr.ccs.tencentyun.com/yunhan" >> "$GITHUB_OUTPUT"
           echo "构建镜像：ccr.ccs.tencentyun.com/yunhan/yunhan-ems-{api,web}:${TAG}"
+
+      - name: 打包体验场景脚本（供部署阶段同步到服务器）
+        run: |
+          set -euo pipefail
+          tar czf ems-demo.tgz -C src/deploy demo
+          ls -lh ems-demo.tgz
+
+      - name: 上传体验场景脚本产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ems-demo
+          path: ems-demo.tgz
+          retention-days: 1
 
       - name: 登录腾讯云 TCR（ccr.ccs.tencentyun.com）
         env:
@@ -117,6 +133,23 @@ jobs:
           printf '%s\n' "${SSH_PRIVATE_KEY}" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
           ssh-keyscan -p "${SSH_PORT:-22}" -H "${SSH_HOST}" >> ~/.ssh/known_hosts
+
+      - name: 下载体验场景脚本产物
+        uses: actions/download-artifact@v4
+        with:
+          name: ems-demo
+          path: /tmp/ems-demo
+
+      - name: 同步体验场景脚本到服务器（/opt/yunhan-deploy/state/ems-src/deploy/demo）
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+        run: |
+          set -euo pipefail
+          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" \
+            'mkdir -p /opt/yunhan-deploy/state/ems-src/deploy && rm -rf /opt/yunhan-deploy/state/ems-src/deploy/demo && tar xzf - -C /opt/yunhan-deploy/state/ems-src/deploy && ls /opt/yunhan-deploy/state/ems-src/deploy/demo/demo.py >/dev/null && echo "场景脚本已同步 -> /opt/yunhan-deploy/state/ems-src/deploy/demo"' \
+            < /tmp/ems-demo/ems-demo.tgz
 
       - name: 确保 EMS 数据库与 schema 就绪（首次部署建库并导入 PG SQL）
         env:

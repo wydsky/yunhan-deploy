@@ -1,0 +1,77 @@
+name: EMS 场景导入
+
+# 导入 EMS 两个真实体验场景（养殖场 + 光储充）到服务器共享 PG / TDengine，并把得到的
+# project_id 回填到服务器 .env，随后重启已部署的模拟器容器（尚未部署时跳过重启）。
+# 触发：仅手动（GitHub → Actions → 本 workflow → Run workflow）。
+# 前置：
+#   1) Deploy Global Config 已同步 scripts/ems-seed.sh 与 initdb；
+#   2) Deploy yunhan-ems 已部署成功并同步场景脚本到服务器 /opt/yunhan-deploy/state/ems-src/deploy/demo；
+#   3) 服务器 .env 已填 EMS_* 变量；TCR 已存在 yunhan/python:3.13-slim 基础镜像（Sync Base Images）。
+# 说明：脚本可重复执行；同场景已存在会先删后建，project_id 会变并回写 .env。
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ems-seed
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  seed:
+    name: 导入体验场景
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    steps:
+      - name: 配置 SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          set -euo pipefail
+          [ -n "${SSH_PRIVATE_KEY}" ] || { echo "缺少 secret: DEPLOY_SSH_KEY" >&2; exit 1; }
+          [ -n "${SSH_HOST}" ] || { echo "缺少 secret: DEPLOY_HOST" >&2; exit 1; }
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "${SSH_PRIVATE_KEY}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "${SSH_PORT:-22}" -H "${SSH_HOST}" >> ~/.ssh/known_hosts
+
+      - name: 执行场景导入（服务器侧 scripts/ems-seed.sh）
+        env:
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          SSH_USER: ${{ secrets.DEPLOY_USER || 'deploy' }}
+        run: |
+          set -euo pipefail
+          ssh -p "${SSH_PORT:-22}" -i ~/.ssh/deploy_key "${SSH_USER}@${SSH_HOST}" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/yunhan-deploy
+          [ -f scripts/ems-seed.sh ] || { echo "服务器缺少 scripts/ems-seed.sh，请先运行 Deploy Global Config" >&2; exit 1; }
+          [ -f state/yunhan-ems.current ] || { echo "EMS 尚未部署成功（无 state/yunhan-ems.current），请先运行 Deploy yunhan-ems" >&2; exit 1; }
+          bash scripts/ems-seed.sh
+          REMOTE
+
+  notify:
+    name: 推送导入结果（企业微信）
+    needs: [seed]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 检出部署仓库
+        uses: actions/checkout@v4
+
+      - name: 推送导入结果（成功失败都推）
+        continue-on-error: true
+        env:
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+          SCENE: EMS 场景导入
+          TARGET: yunhan-ems
+          DEPLOY_RESULT: ${{ needs.seed.result }}
+          DEPLOY_LABEL: 导入
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash scripts/ci/notify-wecom.sh

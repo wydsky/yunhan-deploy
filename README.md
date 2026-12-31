@@ -12,6 +12,7 @@
 >    - 应用版本发布 → 对应应用的 `Deploy <app>` workflow（部署前自动签发/挂载该应用域名证书）
 >    - 证书/站点挂载单独检查或补签 → **`Setup SSL`** workflow（幂等；通常不需要单独点）
 >    - 订单管家演示数据（写入/刷新/清空/查看）→ **`Orderly 演示数据`** workflow（`seed` / `clear` / `status`；数据与 `demo` 命令随 yunhan-orderly 镜像发布，本仓库只做触发）
+>    - 智慧能源 EMS（`ems.yunhanxx.com`）与两个体验场景模拟器（`farm-sim` / `pge-sim`）→ **`Deploy yunhan-ems`** → **`EMS 场景导入`** → **`Deploy EMS Simulators`**（首次步骤见 `docs/yunhan-ems上线手册.md`）
 >    - 全局文件（`nginx/`、`scripts/`、`docker-compose.yml`、`apps.conf`、`initdb/`、备份脚本）→ 统一走 **`Deploy Global Config`** workflow（不随某个应用部署）
 > 4. **服务器上唯一允许的手工改动是 `/opt/yunhan-deploy/.env`**（环境变量 / 密钥），
 >    以 `deploy` 身份编辑，权限 `600`；所有 workflow 都不会覆盖它。
@@ -119,30 +120,40 @@
 │   ├── deploy-spar.yml            # yunhan-spar：构建 api + web 两个镜像并部署
 │   ├── deploy-orderly.yml         # yunhan-orderly：构建 api + web 两个镜像并部署（部署前幂等建空库）
 │   ├── orderly-demo.yml           # yunhan-orderly 演示数据（手动）：调容器内置 `demo` 命令（seed 写入/刷新、clear 清空、status 查看）
+│   ├── deploy-yunhan-ems.yml      # yunhan-ems：构建 api + web 两个镜像并部署（部署前建库导 SQL、同步 deploy/demo 场景脚本）
+│   ├── ems-seed.yml               # EMS 场景导入（手动）：导入养殖场/光储充场景并回填 project_id、重启已部署模拟器
+│   ├── deploy-ems-simulators.yml  # EMS 两个体验场景模拟器（sim-farm / sim-pge）：同镜像双容器部署
 │   ├── deploy-visit-counter.yml   # visit-counter：构建 Go 计数服务并部署
 │   ├── backup.yml                 # 定时（每天北京时间 03:30）/ 手动触发服务器全局备份（scripts/backup.sh）
-│   ├── sync-base.yml              # 手动：把官方基础镜像（postgres / redis / alpine）同步到 TCR（服务器只从 TCR 拉镜像）
+│   ├── sync-base.yml              # 手动：把官方基础镜像（postgres / redis / alpine / tdengine / python）同步到 TCR（服务器只从 TCR 拉镜像）
 │   └── rollback.yml               # 手动 dispatch：回滚某个应用到上一版本或指定 tag
 ├── docker-compose.yml             # 生产编排（全部只绑 127.0.0.1）
 ├── apps.conf                      # 应用注册表：app|services|域名|端口变量|默认端口|健康检查路径
 │                                  #   deploy.sh 与 setup-ssl.sh 按它识别应用；新增应用只追加一行
 ├── .env.example                   # 环境配置模板（真实 .env 只在服务器，绝不入库）
 ├── apps/
-│   └── yunhan-web/
-│       ├── Dockerfile             # 静态站镜像（nginx:1.29-alpine）
-│       └── nginx.conf             # 容器内 nginx（静态托管）
+│   ├── yunhan-web/
+│   │   ├── Dockerfile             # 静态站镜像（nginx:1.29-alpine）
+│   │   └── nginx.conf             # 容器内 nginx（静态托管）
+│   └── yunhan-ems-simulator/
+│       ├── Dockerfile             # 模拟器 Web 操作台镜像（headless Linux，ems-sim web）
+│       └── entrypoint.sh          # 把 compose 环境变量拼成 ems-sim web 参数
 ├── initdb/postgres/
 │   ├── 01-init-databases.sh       # 首次初始化：导入 admin / spar 两套 schema，并创建 orderly 空库
 │   └── sql/
 │       ├── admin/01_yunhan_schema.sql   # 摘自 yunhan-admin 仓库（PG 版快照）
-│       └── spar/01_yunhan_schema.sql    # 摘自 yunhan-spar 仓库（PG 版快照）
+│       ├── spar/01_yunhan_schema.sql    # 摘自 yunhan-spar 仓库（PG 版快照）
+│       └── ems/{01_yunhan_schema,02_quartz,03_yunhan_ems_schema}.sql  # EMS PG schema（ensure-ems-db.sh 导入）
 ├── nginx/                         # 宿主机 nginx（反代 + SSL 终结；经符号链接被 /etc/nginx 引用）
 │   ├── conf.d/
 │   │   ├── 00-default.conf        # 80 兜底：仅 ACME 校验，其余 404
 │   │   ├── yunhan-web.conf        # www.yunhanxx.com
 │   │   ├── yunhan-admin.conf      # admin.yunhanxx.com
 │   │   ├── yunhan-spar.conf       # spar.yunhanxx.com
-│   │   └── yunhan-orderly.conf    # orderly.yunhanxx.com
+│   │   ├── yunhan-orderly.conf    # orderly.yunhanxx.com
+│   │   ├── yunhan-ems.conf        # ems.yunhanxx.com（含 WebSocket 透传）
+│   │   ├── yunhan-farm-sim.conf   # farm-sim.yunhanxx.com
+│   │   └── yunhan-pge-sim.conf    # pge-sim.yunhanxx.com
 │   └── snippets/ssl-params.conf   # 通用 TLS 参数
 ├── visit-counter/                 # 官网访问量计数服务（Go 单二进制，复用共享 Redis db 2）
 ├── scripts/
@@ -157,6 +168,8 @@
 │   ├── global-apply.sh            # 全局配置应用与自检（Deploy Global 调用）：compose 语法 / nginx -t+reload / 已部署应用逐个 selfcheck
 │   ├── global-recover.sh          # 全局配置失败恢复：从 state/global-prev 还原 nginx/scripts/compose/apps.conf 并 reload
 │   ├── ensure-pg-db.sh            # 幂等确保共享 PG 中存在指定空库（orderly 等新应用首次上线前调用）
+│   ├── ensure-ems-db.sh           # 幂等建 yunhan_ems 库并导入 EMS 的 3 个 PG SQL
+│   ├── ems-seed.sh                # 导入养殖场/光储充体验场景、回填 project_id、重启已部署模拟器（可重复执行）
 │   ├── deploy-visit-counter.sh    # visit-counter 部署（pull + up + healthz 自检，失败自动回滚）
 │   ├── resource-report.sh         # 资源水位巡检（只读）：宿主机内存/swap + 每容器占用/上限 + 容器状态
 │   ├── backup.sh                  # 全局备份（Backup workflow 调用）：PostgreSQL / Redis / 上传卷 / .env + 过期清理
@@ -167,6 +180,8 @@
 └── docs/
     ├── 首次上线操作手册.md        # 面向小白：逐步照做（用户/目录/命令/预期输出/排错）
     ├── 新增应用操作手册.md        # 接入新项目 / 新域名 / 新证书的完整步骤（含脚本化复制命令）
+    ├── yunhan-orderly上线手册.md  # 订单管家上线与演示数据
+    ├── yunhan-ems上线手册.md      # EMS 云端/单机/边缘/设备接入/验收/运维
     └── 服务器规划.md              # 4 核 4G 单机的资源/端口/安全规划
 ```
 
@@ -350,12 +365,15 @@ ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP> \
 
 | Workflow | 说明 |
 |---|---|
-| `Sync Base Images` | 把官方 `postgres:17-alpine`、`redis:7-alpine`、`alpine:3.20` 同步到 TCR（服务器访问 docker.io 会超时，必须从 TCR 拉基础镜像；只需首次上线前 / 升级基础镜像版本时跑一次） |
+| `Sync Base Images` | 把官方 `postgres:17-alpine`、`redis:7-alpine`、`alpine:3.20`、`tdengine/tdengine:3.3.6.0`、`python:3.13-slim` 同步到 TCR（服务器访问 docker.io 会超时，必须从 TCR 拉基础镜像；只需首次上线前 / 升级基础镜像版本时跑一次） |
 | `Deploy Global Config` | 同步全局文件（nginx / scripts / compose / apps.conf / initdb）并校验 |
 | `Deploy yunhan-admin` | 构建 `yunhan-admin-api` + `yunhan-admin-web`，启动 `admin-api` / `admin-web` + 共享 `postgres` / `redis` |
 | `Deploy yunhan-spar` | 构建 `yunhan-spar-api` + `yunhan-spar-web`，启动 `spar-api` / `spar-web` |
 | `Deploy yunhan-orderly` | 构建 `yunhan-orderly-api` + `yunhan-orderly-web`，启动 `orderly-api` / `orderly-web`（启动时自动迁移建表） |
 | `Orderly 演示数据` | 手动选择 `seed`（写入/刷新演示数据）/ `clear`（一键清空演示数据）/ `status`（查看规模）；经服务器上 `yunhan-orderly-api` 容器执行镜像内置 `demo` 命令，数据与 SQL 由 yunhan-orderly 仓库维护并随镜像发布（需先部署含该命令的 orderly 镜像，详见 `docs/yunhan-orderly上线手册.md`「演示数据」章节） |
+| `Deploy yunhan-ems` | 构建 `yunhan-ems-api` + `yunhan-ems-web`，幂等建 `yunhan_ems` 库并导入 3 个 PG SQL，启动 `tdengine` / `ems-api` / `ems-web`，同步 `deploy/demo` 到服务器；首次部署同时自动签发 `ems.yunhanxx.com` 证书 |
+| `EMS 场景导入` | 手动：导入养殖场 + 光储充体验场景到共享 PG/TDengine，回填 `.env` 的 `EMS_FARM_PROJECT_ID` / `EMS_PGE_PROJECT_ID`，模拟器已部署时重启加载（详见 `docs/yunhan-ems上线手册.md` 第 4 步） |
+| `Deploy EMS Simulators` | 构建 `yunhan-ems-simulator` 镜像，启动 `sim-farm` / `sim-pge` 两个容器（`farm-sim.yunhanxx.com` / `pge-sim.yunhanxx.com`） |
 | `Deploy yunhan-web` | 静态站 |
 
 > 镜像仓库为腾讯云 TCR（命名空间 `yunhan`）。服务器拉取前由 `deploy.sh` 用 `.env` 的

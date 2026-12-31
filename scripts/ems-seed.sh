@@ -3,20 +3,32 @@
 #  导入 EMS 两个真实体验场景（养殖场 + 光储充）到服务器共享 PG / TDengine，
 #  并把得到的 project_id 回填到服务器 .env，随后重启两个模拟器容器。
 # ------------------------------------------------------------------------------
-#  前提：ems-api / ems-web / tdengine 已部署且健康；服务器 .env 已填 EMS_* 变量。
+#  前提：ems-api / ems-web / tdengine 已部署且健康；服务器 .env 已填 EMS_* 变量；
+#        Deploy yunhan-ems 已把 yunhan-ems 仓库的 deploy/demo 同步到 ${EMS_SRC_DIR}/deploy/demo。
 #  做法：起一次性 python 容器，挂载 deploy/demo 目录，用 psycopg2 连共享 PG、
 #        用 REST 连内网 tdengine:6041，调用 demo.py create --scenario。
-#  幂等：demo.py 按 project_code 判重，重复执行会跳过已存在的项目。
-#  用法（服务器 · deploy · /opt/yunhan-deploy）：
+#  可重复执行：同场景已存在会先删后建（project_id 会变），脚本随后回填 .env；
+#             模拟器已部署时重启加载新 project_id，尚未部署时跳过重启（由 Deploy EMS Simulators 直接启动）。
+#  用法（服务器 · deploy · /opt/yunhan-deploy，一般由 Actions「EMS 场景导入」触发）：
 #     bash scripts/ems-seed.sh            # 导入两场景并回填 project_id
 # ==============================================================================
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+mkdir -p state
+exec 9> "state/.deploy.lock"
+if ! flock -w 600 9; then
+  echo "[ems-seed] 另一个部署/场景导入任务持有锁超过 600s，退出" >&2
+  exit 1
+fi
 set -a; . ./.env; set +a
 
 PYTHON_IMG="${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/python:3.13-slim"
-EMS_SRC="${EMS_SRC_DIR:-/opt/yunhan-ems-src}"   # yunhan-ems 源码（含 deploy/demo/）
+EMS_SRC="${EMS_SRC_DIR:-/opt/yunhan-deploy/state/ems-src}"   # Deploy yunhan-ems 自动同步 deploy/demo 到该目录
+[ -f "${EMS_SRC}/deploy/demo/demo.py" ] || {
+  echo "[ems-seed] 缺少 ${EMS_SRC}/deploy/demo/demo.py：请先运行 Deploy yunhan-ems（会同步场景脚本），或自定义 EMS_SRC_DIR 指向 yunhan-ems 源码目录" >&2
+  exit 1
+}
 
 PG_USER="${POSTGRES_USER:-yunhan}"
 PG_PASS="${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 未设置}"
@@ -39,7 +51,8 @@ run_demo() {
     -e "PG_URL=${PG_URL}" -e "TD_URL=${TD_URL}" \
     -e "TD_USER=${TD_USER}" -e "TD_PASS=${TD_PASS}" -e "TD_DB=${TD_DB}" \
     "${PYTHON_IMG}" sh -c '
-      pip install --quiet --no-cache-dir psycopg2-binary >/dev/null
+      pip install --quiet --no-cache-dir -i https://mirrors.cloud.tencent.com/pypi/simple psycopg2-binary >/dev/null 2>&1 \
+        || pip install --quiet --no-cache-dir psycopg2-binary >/dev/null
       python3 demo.py create --scenario farm-energy \
         --mysql-url "$PG_URL" --td-url "$TD_URL" --td-user "$TD_USER" \
         --td-pass "$TD_PASS" --td-db "$TD_DB" --backend http://ems-api:8090
@@ -74,6 +87,21 @@ set_env() {
 set_env EMS_FARM_PROJECT_ID "$FARM_PID"
 set_env EMS_PGE_PROJECT_ID "$PGE_PID"
 
-echo "[ems-seed] 重启两个模拟器容器以加载新 project_id ..."
-IMAGE_TAG="${IMAGE_TAG:-${EMS_SEED_TAG:-seed}}" docker compose up -d sim-farm sim-pge
+have_sim=0
+for c in yunhan-farm-sim yunhan-pge-sim; do
+  docker inspect "$c" >/dev/null 2>&1 && have_sim=1
+done
+if [ "$have_sim" = "1" ]; then
+  SIM_TAG="$(cat state/yunhan-farm-sim.current 2>/dev/null || true)"
+  [ -n "$SIM_TAG" ] || SIM_TAG="$(docker inspect -f '{{.Config.Image}}' yunhan-farm-sim 2>/dev/null | sed 's/.*://' || true)"
+  [ -n "$SIM_TAG" ] || SIM_TAG="$(docker inspect -f '{{.Config.Image}}' yunhan-pge-sim 2>/dev/null | sed 's/.*://' || true)"
+  if [ -n "$SIM_TAG" ]; then
+    echo "[ems-seed] 重启两个模拟器容器以加载新 project_id（IMAGE_TAG=${SIM_TAG}）..."
+    IMAGE_TAG="$SIM_TAG" docker compose up -d --force-recreate sim-farm sim-pge
+  else
+    echo "[ems-seed] !! 未识别现有模拟器镜像 tag，跳过重启；请重新运行 Deploy EMS Simulators 使新 project_id 生效" >&2
+  fi
+else
+  echo "[ems-seed] 模拟器尚未部署，跳过重启（随后运行 Deploy EMS Simulators 会直接用新 project_id 启动）"
+fi
 echo "[ems-seed] 完成"

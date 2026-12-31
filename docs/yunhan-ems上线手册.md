@@ -69,19 +69,24 @@ EMS 有三条部署线，**不要混**：
 
 ### 2.3 服务器 `.env`（服务器 · deploy，`/opt/yunhan-deploy/.env`，权限 600）
 
+> ⚠ **必须在第 2 步 Deploy Global Config 之前完成**：新版 `docker-compose.yml` 的 `ems-api` 对下列三个密钥使用必填校验（`${VAR:?}`），缺变量会让 `Deploy Global Config` 的 compose 语法校验直接失败并自动回滚；`ensure-ems-db.sh` 等脚本也依赖这些变量。
+
 ```bash
 cd /opt/yunhan-deploy
-# 三个密钥互不相同，各生成一次
+# 三个密钥互不相同，各生成一次（已有非空值则跳过；不回显明文）
 for k in EMS_JWT_SECRET EMS_CHANNEL_SECRET EMS_KEY_WRAP_SECRET; do
-  grep -q "^${k}=" .env || echo "${k}=$(openssl rand -hex 32)" >> .env
+  if ! grep -q "^${k}=." .env; then
+    sed -i "/^${k}=/d" .env
+    echo "${k}=$(openssl rand -hex 32)" >> .env
+  fi
 done
-# 端口与源码路径（已存在则跳过）
+# 端口（可省，compose 有相同默认值；已存在则跳过）
 grep -q '^EMS_WEB_PORT=' .env || echo 'EMS_WEB_PORT=10085' >> .env
 grep -q '^FARM_SIM_PORT=' .env || echo 'FARM_SIM_PORT=10086' >> .env
 grep -q '^PGE_SIM_PORT=' .env || echo 'PGE_SIM_PORT=10087' >> .env
 grep -q '^TDENGINE_REST_PORT=' .env || echo 'TDENGINE_REST_PORT=16041' >> .env
-grep -q '^EMS_SRC_DIR=' .env || echo 'EMS_SRC_DIR=/opt/yunhan-ems-src' >> .env
-grep '^EMS_' .env
+# 确认（只显示键名与值的长度，不打印明文）
+awk -F= '/^EMS_/{printf "%s len=%d\n", $1, length($2)}' .env
 ```
 
 EMS 相关变量（对照 `.env.example` 核对，不要重复追加）：
@@ -95,20 +100,17 @@ EMS 相关变量（对照 `.env.example` 核对，不要重复追加）：
 | `EMS_DEPLOYMENT_MODE` | `saas`（平台）/ `private`（私有化单租户） | `private` 会自动开启单租户，仅按项目隔离 |
 | `EMS_CAPTCHA_ENABLED` | 演示 `false`；**正式开放前改 `true`** | 登录验证码 |
 | `EMS_CORS_ALLOWED_ORIGINS` | `https://ems.yunhanxx.com` | 换成客户实际域名 |
-| `EMS_TSDB_DATABASE` / `USERNAME` / `PASSWORD` | `yunhan_ems` / `yunhan_ems` / 必填强口令 | TDengine 业务库与账号 |
+| `EMS_TSDB_DATABASE` / `USERNAME` / `PASSWORD` | `yunhan_ems` / `yunhan_ems` / 强口令（留空用 compose 默认 `Yunhan_ems_2026`，正式环境务必改） | TDengine 业务库与账号 |
 | `EMS_FARM_PROJECT_ID` / `EMS_PGE_PROJECT_ID` | 由 `ems-seed.sh` 回填 | 模拟器对接的项目 ID |
 | `SIM_WEB_USER` / `SIM_WEB_PASSWORD` | `admin` / 演示 `admin123`，**正式改强口令** | 模拟器 Web 登录账号 |
 | `EMS_SEED_USER` / `EMS_SEED_PASSWORD` | 演示 `admin` / `admin123` | 模拟器自举与 `ems-seed.sh` 调后端用的账号 |
 | `ENFORCE_INITIAL_PASSWORD_CHANGE` | 演示 `false`；正式 `true` | 演示需要保持 `false`（seed 脚本以 `admin/admin123` 登录） |
+| `EMS_SRC_DIR` | 默认 `/opt/yunhan-deploy/state/ems-src`（一般不用写） | 体验场景脚本目录；`Deploy yunhan-ems` 自动同步 `deploy/demo` 到 `${EMS_SRC_DIR}/deploy/demo` |
 | `BACKUP_PG_DBS` / `BACKUP_UPLOAD_VOLUMES` | 含 `yunhan_ems` / `yunhan-ems-upload` | 备份范围，确认已包含 |
 
-### 2.4 服务器检出 EMS 源码（供 `ems-seed.sh` 挂载 `deploy/demo`）
+### 2.4 体验场景脚本（无需手工检出）
 
-```bash
-# 服务器 · deploy
-git clone https://gitee.com/yunhaninfo/yunhan-ems.git /opt/yunhan-ems-src
-# 私有仓库则在 URL 中使用具备读权限的凭据，或配置 deploy key
-```
+`scripts/ems-seed.sh` 需要 yunhan-ems 仓库的 `deploy/demo/`。`Deploy yunhan-ems` 在构建阶段打包、部署阶段自动同步到服务器 `/opt/yunhan-deploy/state/ems-src/deploy/demo`（`deploy` 用户可写；旧文档的 `/opt/yunhan-ems-src` 位于 root 的 `/opt` 下，deploy 无法创建，已废弃）。若在 `.env` 自定义了 `EMS_SRC_DIR`，则自行把 `deploy/demo` 放到 `${EMS_SRC_DIR}/deploy/demo`。
 
 ## 3. 云端部署（GitHub Actions，按顺序）
 
@@ -117,6 +119,9 @@ git clone https://gitee.com/yunhaninfo/yunhan-ems.git /opt/yunhan-ems-src
 ### 第 1 步：Sync Base Images
 
 把 `postgres:17-alpine`、`redis:7-alpine`、`alpine:3.20`、`tdengine/tdengine:3.3.6.0`、`python:3.13-slim` 同步到 TCR（入参留空用默认列表）。
+
+- 推送前确认 TCR 命名空间 `yunhan` 下已创建仓库：`postgres`、`redis`、`alpine`、`tdengine`、`python`（基础镜像），以及 `yunhan-ems-api`、`yunhan-ems-web`、`yunhan-ems-simulator`（EMS 首次构建推送前创建；个人版 TCR 不会自动建库，推送报 `name unknown` / 404 即缺仓库）。
+- 已执行过基础镜像同步的服务器，只需补跑一次把 `tdengine/tdengine:3.3.6.0` 与 `python:3.13-slim` 推到 TCR。
 
 ### 第 2 步：Deploy Global Config
 
@@ -138,16 +143,15 @@ curl -fsS https://ems.yunhanxx.com/api/health
 
 ### 第 4 步：导入两个体验场景
 
-```bash
-# 服务器 · deploy
-cd /opt/yunhan-deploy && bash scripts/ems-seed.sh
-```
+推荐走 Actions：`Actions → EMS 场景导入 → Run workflow`（等价于服务器 `deploy` 执行 `cd /opt/yunhan-deploy && bash scripts/ems-seed.sh`）。
 
-做三件事：一次性 Python 容器连共享 PG + TDengine 执行 `demo.py create --scenario farm-energy` 与 `pv-ess-ev-park`（13 + 10 台设备、历史时序、阈值联动策略种子）→ 按 `project_code` 读回 `DEMO-FARM` / `DEMO-PV-ESS-EV` 的 `project_id` 写回 `.env`（`EMS_FARM_PROJECT_ID` / `EMS_PGE_PROJECT_ID`）→ 重启 `sim-farm` / `sim-pge` 加载新项目 ID。脚本按 `project_code` 幂等，可重复执行。
+做三件事：一次性 Python 容器连共享 PG + TDengine 执行 `demo.py create --scenario farm-energy` 与 `pv-ess-ev-park`（13 + 10 台设备、历史时序、阈值联动策略种子）→ 按 `project_code` 读回 `DEMO-FARM` / `DEMO-PV-ESS-EV` 的 `project_id` 写回 `.env`（`EMS_FARM_PROJECT_ID` / `EMS_PGE_PROJECT_ID`）→ 若模拟器已部署则重启 `sim-farm` / `sim-pge` 加载新项目 ID；尚未部署则跳过重启（第 5 步会直接用新 ID 启动）。脚本可重复执行（同场景先删后建）。
 
-> 场景定义来自服务器上的 `/opt/yunhan-ems-src`（`EMS_SRC_DIR`）。若演示场景本身有改动（例如项目显示名、新增设备/测点），先在该目录执行 `git pull` 再跑 `ems-seed.sh`；`demo.py create` 会**先删后建**同场景演示项目，因此 `project_id` 会变，脚本已负责回写 `.env` 并重启两个模拟器容器。
+> 场景定义来自 `Deploy yunhan-ems` 同步的最新 `deploy/demo`（`/opt/yunhan-deploy/state/ems-src/deploy/demo`）。若演示场景本身有改动（例如项目显示名、新增设备/测点），重跑一次 **Deploy yunhan-ems**（同步场景脚本）再跑 **EMS 场景导入** 即可，无需登录服务器 `git pull`。注意 `demo.py create` 会**先删后建**同场景演示项目，因此 `project_id` 会变，脚本已负责回写 `.env` 并在模拟器已部署时重启容器。
 
 ### 第 5 步：Deploy EMS Simulators
+
+> 前置：`farm-sim.yunhanxx.com` 与 `pge-sim.yunhanxx.com` 的 A 记录已解析到服务器（`nslookup farm-sim.yunhanxx.com` 返回本机 IP）。域名未解析会导致首次证书签发失败，部署直接报错回滚（不会留下半启动容器）。
 
 `Actions → Deploy EMS Simulators → Run workflow`（`ref` 默认 `main`）。构建 `yunhan-ems-simulator` 镜像并部署 `yunhan-farm-sim`、`yunhan-pge-sim` 两个容器，`--auto-connect` 走内网 `http://ems-web:80` 自举：登录 EMS → 建网关 → 签发网关密钥 → 连 WS 下行 → 周期上行。
 
@@ -374,7 +378,7 @@ grep -n "insert into ems_protocol_driver" -A 8 /opt/yunhan-deploy/initdb/postgre
 |---|---|---|---|
 | 1 | 云端平台健康 | `curl -fsS https://ems.yunhanxx.com/api/health`；`bash scripts/selfcheck.sh yunhan-ems` | 200；自检退出码 0 |
 | 2 | 三个应用部署成功 | `docker ps`（`yunhan-ems-api`、`yunhan-ems-web`、`yunhan-tdengine`、`yunhan-farm-sim`、`yunhan-pge-sim` healthy） | 全部 healthy |
-| 3 | 演示场景导入 | `bash scripts/ems-seed.sh` 输出 `DEMO-FARM=… DEMO-PV-ESS-EV=…`；EMS 项目列表依次为「云瀚智慧养殖场」「云瀚光储充一体化零碳园区」 | 两项目可切换，默认进入养殖场 |
+| 3 | 演示场景导入 | Actions **EMS 场景导入** 成功（或服务器 `bash scripts/ems-seed.sh` 输出 `DEMO-FARM=… DEMO-PV-ESS-EV=…`）；EMS 项目列表依次为「云瀚智慧养殖场」「云瀚光储充一体化零碳园区」 | 两项目可切换，默认进入养殖场 |
 | 4 | 设备台账齐全 | EMS 养殖场项目设备 13 台 / 光储充 10 台 | 与场景一致 |
 | 5 | 实时数据上报 | EMS 实时监控/驾驶舱：养殖场 54 测点、光储充 48 测点有值且在更新 | 测点覆盖完整、数值在刷新 |
 | 6 | 策略与指令闭环 | 模拟器 Web 注入超阈值（如舍温 35℃/氨气 25ppm），等策略周期（约 60s） | EMS 控制任务 `success`，模拟器「最近下行指令」有回执 `commandAck success` |
