@@ -1,185 +1,456 @@
-# yunhan-ems（智慧能源管理系统）+ 两个体验场景上线手册
+# yunhan-ems 完整部署手册
 
-> 适用场景：服务器已按 [docs/首次上线操作手册.md](./首次上线操作手册.md) 上线过
-> `www / admin / spar / orderly`，现在通过本仓库把 **yunhan-ems**（Gitee
-> `yunhaninfo/yunhan-ems`）、**yunhan-ems-simulator**（Gitee
-> `yunhaninfo/yunhan-ems-simulator`）以及「养殖场能耗管理」「光储充一体化零碳园区」
-> 两个真实体验场景接入并上线。
+> 覆盖范围：**服务器云端部署 → 体验场景与模拟器 → 现场边缘网关 → 客户设备接入 → 验收 → 运维**。
+> 读者：交付 / 实施 / 运维。按章节顺序执行即可，不需要凭记忆补步骤。
 >
-> 所有服务器变更走 GitHub Actions；服务器上唯一允许的手工改动仍是
-> `/opt/yunhan-deploy/.env`（deploy 身份，权限 600）。
->
-> 约定：
-> - `本地` = Windows 电脑 Git Bash，仓库 `D:\AIWorkSpace\projects\yunhan-deploy`
-> - `服务器 · deploy` = `ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP>`
-> - 证书签发与 nginx 站点挂载已自动化（root 辅助脚本 `/usr/local/sbin/yunhan-setup-ssl`），
->   存量服务器若未安装过，需以 root 一次性执行 `cd /opt/yunhan-deploy && bash scripts/install-ssl-helper.sh`
+> 记号约定：
+> - `本地 · deploy`：Windows 电脑 Git Bash，仓库 `D:\AIWorkSpace\projects\yunhan-deploy`
+> - `服务器 · deploy`：`ssh -i ~/.ssh/yunhan_deploy deploy@<服务器IP>`
+> - `服务器 · root`：同一台服务器以 root 登录
+> - 适用前提：服务器已按 [首次上线操作手册](./首次上线操作手册.md) 初始化（bootstrap、deploy 用户、nginx、证书辅助脚本）
+> - EMS 单机 docker compose 部署（客户内网、不上平台）见 EMS 仓库 `deploy/README.md`，本手册第 4 节给出差异与对照
 
-## 一、架构与关键决策
+## 0. 部署全景
 
-EMS 与现有 4 个应用有两处不同，已在本仓库落地处理：
+EMS 有三条部署线，**不要混**：
 
-1. **关系库复用共享 PostgreSQL 新库 `yunhan_ems`**（不新增 MySQL 容器），Redis 用 db 4。
-   - 后端原生支持 PG（`driver="postgresql"` + `sqlx-postgres`），PG 版 40 张 EMS 表齐全；
-   - `yunhan-ems` 的 `deploy/demo/demo.py` 已加 PG 兼容层（识别 `postgres://`，MySQL 路径零改动）；
-   - 共享 PG 数据卷已初始化，`01-init-databases.sh` 不会再跑，故由 `scripts/ensure-ems-db.sh`
-     幂等建库并导入 EMS 的 3 个 PG SQL（快照在 `initdb/postgres/sql/ems/`）。
-   - 已修复 EMS PG 版 `01_yunhan_schema.sql` 中两处重复 `CREATE INDEX`（否则全新空库导入中断）。
-2. **新增 TDengine 3 时序库**（`127.0.0.1:16041`，768m 上限）：EMS 实时上报、历史时序、
-   策略判定依赖它，由一次性 `tdengine-init` 建库 + 建业务账号。
+| 形态 | 跑什么 | 部署在哪 | 用哪份部署物 |
+|---|---|---|---|
+| A. 云端平台（演示 / SaaS） | `ems-api` + `ems-web` + TDengine + 共享 PG/Redis；演示环境另加 `sim-farm` / `sim-pge` 两个模拟器容器 | `yunhan-deploy` 服务器（Docker Compose + GitHub Actions） | 本手册第 2–5 节 |
+| B. 单机 / 客户内网 | 同上，不含模拟器容器；关系库可用 MySQL 或 PostgreSQL | 客户自备服务器 / 虚拟机 | EMS 仓库 `deploy/docker-compose.yml` + `deploy/README.md` |
+| C. 现场边缘 | `edge-gateway`（thick）或 `edge-gateway-lite`（thin） | 客户项目现场（配电间 / 网关柜，Linux） | `edge/` 编译出的静态二进制 + `edge/config/default.toml` |
 
-两个体验场景的模拟器以 **headless Web 容器**常驻：共用镜像
-`yunhan-ems-simulator`，靠环境变量区分场景 / 项目 / 网关 / 端口，`--auto-connect`
-走内网 `http://ems-web:80` 对接 EMS（自举台账 → 签发网关密钥 → WS 下行 → 实时上报）。
+现场边缘与设备接入（第 6、7 节）**对 A、B 两条路线通用**：云端都不直连现场设备，现场协议（Modbus TCP / IEC 104 / OPC UA / DL/T 645）只在边缘网关终结，网关用 HTTP 上行 + WS 下行与云端通信。
 
 ```
-公网 80/443 ──▶ 宿主机 nginx（TLS 终结）
-                  ├─ ems.yunhanxx.com      → 127.0.0.1:10085 ems-web  ─/api/→ ems-api:8090
-                  ├─ farm-sim.yunhanxx.com → 127.0.0.1:10086 sim-farm（养殖场）
-                  └─ pge-sim.yunhanxx.com  → 127.0.0.1:10087 sim-pge （光储充）
-                                                 │  HTTP+WS 内网
-                                                 ▼
-                        ems-api ──▶ 共享 postgres/yunhan_ems + redis/db4 + tdengine/yunhan_ems
+现场设备（电表 / PLC / 传感器 / 逆变器 …）
+        │ Modbus TCP / IEC 104 / OPC UA / DL/T 645（现场网段）
+        ▼
+现场边缘网关 edge-gateway（thick：72h 缓存 + 本地策略 + L0 裁决）
+        │ 上行 POST /edge/v1/tsdata/ingest（HMAC v2）  WS /ws/ems/v1（指令 + 回执）
+        ▼
+公网 443 ──▶ 宿主机 nginx（TLS 终结）
+              ├─ ems.yunhanxx.com      → 127.0.0.1:10085  ems-web ─/api/→ ems-api:8090
+              ├─ farm-sim.yunhanxx.com → 127.0.0.1:10086  sim-farm（演示用，替代现场边缘）
+              └─ pge-sim.yunhanxx.com  → 127.0.0.1:10087  sim-pge （演示用，替代现场边缘）
+                                             │
+                        ems-api ──▶ 共享 PostgreSQL（yunhan_ems）+ Redis(db4) + TDengine（yunhan_ems）
 ```
 
-## 二、接入清单（本仓库已配置好）
+## 1. 组件、端口与域名
 
-| 位置 | 内容 |
-|---|---|
-| `apps.conf` | 追加 `yunhan-ems`、`yunhan-farm-sim`、`yunhan-pge-sim` 三行 |
-| `docker-compose.yml` | `tdengine` + `tdengine-init` + `ems-upload-init` + `ems-api` + `ems-web` + `sim-farm` + `sim-pge`；新增 3 个数据卷；postgres 段加 `EMS_DB_NAME` |
-| `nginx/conf.d/yunhan-ems.conf` 等 3 个 | 各域名 80→443、TLS、WS upgrade 透传、反代对应 127.0.0.1 端口 |
-| `.github/workflows/deploy-yunhan-ems.yml` | 构建 `yunhan-ems-api` / `yunhan-ems-web` → 推 TCR → 幂等建库导 PG SQL → `deploy.sh` → `selfcheck.sh` → 失败自动回滚 |
-| `.github/workflows/deploy-ems-simulators.yml` | 构建 `yunhan-ems-simulator` → 推 TCR → 部署 `yunhan-farm-sim` 与 `yunhan-pge-sim` |
-| `.github/workflows/sync-base.yml` | 默认列表纳入 `tdengine/tdengine:3.3.6.0`、`python:3.13-slim`，并支持带命名空间镜像 |
-| `apps/yunhan-ems-simulator/{Dockerfile,entrypoint.sh}` | 模拟器 Linux headless 镜像（编译期装 eframe 的 X11/Wayland/ALSA 头文件，运行时不启 GUI） |
-| `scripts/ensure-ems-db.sh` | 幂等建 `yunhan_ems` 库并导入 3 个 PG SQL（已初始化则跳过） |
-| `scripts/ems-seed.sh` | 一次性 Python 容器跑 `demo.py create` 导入两场景 → 回填 `project_id` 到 `.env` → 重启模拟器 |
-| `initdb/postgres/sql/ems/` | EMS 的 3 个 PG SQL 快照（供 `ensure-ems-db.sh` 导入） |
-| `.env.example` | EMS / 模拟器端口与密钥、TDengine 变量、备份清单含 `yunhan_ems` 与 `yunhan-ems-upload` |
-| `docs/服务器规划.md`、`README.md` | 端口表、域名表、拓扑与纳管清单同步更新 |
+| 组件 | 形态 | 宿主机端口（仅 127.0.0.1） | 说明 |
+|---|---|---|---|
+| `ems-web` | 容器 Nginx 托管前端 + 反代 `/api/`、`/ws/` | `EMS_WEB_PORT`，默认 10085 | 对外域名 `ems.yunhanxx.com` |
+| `ems-api` | 容器 | 容器内 8090，不映射宿主机 | 健康检查 `/health`，经前端为 `/api/health` |
+| `tdengine` + `tdengine-init` | 容器（3.3.6.0，内存上限 768m） | `TDENGINE_REST_PORT`，默认 16041 | 一次性 init 建库建账号 `ems_tsdb_*` |
+| `ems-upload-init` | 一次性容器 | — | 初始化上传卷属主 |
+| 共享 PostgreSQL 17 | 共享容器 `yunhan-postgres` | 15432 | 新库 `yunhan_ems`（`EMS_DB_NAME`），98 张表 |
+| 共享 Redis 7 | 共享容器 | 16379 | EMS 用 **db 4** |
+| `sim-farm` / `sim-pge` | 容器（演示用） | `FARM_SIM_PORT` / `PGE_SIM_PORT`（10086 / 10087） | 共用镜像 `yunhan-ems-simulator`，靠环境变量区分场景 |
 
-## 三、前置检查（本地 · 浏览器）
+- 服务器建议：≥4 核 8G（最低 4C4G，手册记录常驻约 2.1G，上线后以 `bash scripts/resource-report.sh` 实测为准）；系统盘留足备份与日志空间。
+- 数据库初始化：`scripts/ensure-ems-db.sh` 幂等建 `yunhan_ems` 库并导入 `initdb/postgres/sql/ems/` 下 3 个 PG SQL（`01_yunhan_schema.sql`、`02_quartz.sql`、`03_yunhan_ems_schema.sql`，后者含 6 条内置协议驱动种子）。
+- 域名：`ems.yunhanxx.com`、`farm-sim.yunhanxx.com`、`pge-sim.yunhanxx.com` 三条 A 记录指向服务器 IP（只需正式 EMS 时可只建 `ems`）。
 
-1. **TCR 命名空间 `yunhan` 下创建仓库**（个人版不会自动建库）：
-   `yunhan-ems-api`、`yunhan-ems-web`、`yunhan-ems-simulator`、`tdengine`、`python`。
-2. **Gitee 仓库** `yunhaninfo/yunhan-ems` 与 `yunhaninfo/yunhan-ems-simulator`
-   可被 Actions 的 `GITEE_USER` / `GITEE_TOKEN` 读取；确保两仓 `main` 已合并本轮改动
-   （EMS 的 `demo.py` PG 适配 + PG schema 重复索引修复、模拟器的两场景模板/剧本）。
-3. **DNS 添加 3 条 A 记录** → `<服务器IP>`：
-   `ems`、`farm-sim`、`pge-sim`（均属已备案主域 `yunhanxx.com`，无需单独备案）。
-   本地 `nslookup ems.yunhanxx.com` 确认生效。
+## 2. 部署前准备（一次性）
 
-## 四、上线步骤（按顺序）
+### 2.1 服务器与网络
 
-### 第 1 步：补服务器 `.env`（服务器 · deploy）
+1. 腾讯云安全组入站只放行：TCP 22（建议限固定 IP）、80、443。
+2. DNS 添加三条 A 记录（见上）。本地 `nslookup ems.yunhanxx.com` 确认解析生效——**未生效则证书签发必失败**。
+3. 服务器已按首次上线手册初始化：`/opt/yunhan-deploy` 仓库、`deploy` 用户、Docker、`/usr/local/sbin/yunhan-setup-ssl` 证书辅助脚本（未装则 `服务器 · root` 执行 `cd /opt/yunhan-deploy && bash scripts/install-ssl-helper.sh`）。
+
+### 2.2 镜像仓库（TCR）与 GitHub Secrets
+
+- TCR 命名空间 `yunhan` 下需有仓库：`yunhan-ems-api`、`yunhan-ems-web`、`yunhan-ems-simulator`、`tdengine`、`python`（个人版不会自动建库）。
+- GitHub Secrets 已配齐 6 个：部署 SSH 2 个 + Gitee 源码拉取 2 个（`GITEE_USER` / `GITEE_TOKEN`）+ TCR 2 个（`TCR_USERNAME` / `TCR_PASSWORD`）。
+- Gitee 仓库 `yunhaninfo/yunhan-ems` 与 `yunhaninfo/yunhan-ems-simulator` 可被 Actions 读取，且 `main` 分支已合入本次要部署的改动。
+
+### 2.3 服务器 `.env`（服务器 · deploy，`/opt/yunhan-deploy/.env`，权限 600）
 
 ```bash
 cd /opt/yunhan-deploy
-# 生成 3 个独立随机密钥（互不相同，openssl rand -hex 32）
+# 三个密钥互不相同，各生成一次
 for k in EMS_JWT_SECRET EMS_CHANNEL_SECRET EMS_KEY_WRAP_SECRET; do
   grep -q "^${k}=" .env || echo "${k}=$(openssl rand -hex 32)" >> .env
 done
-# 端口与源码路径（按 .env.example 对照，避免重复追加）
+# 端口与源码路径（已存在则跳过）
 grep -q '^EMS_WEB_PORT=' .env || echo 'EMS_WEB_PORT=10085' >> .env
 grep -q '^FARM_SIM_PORT=' .env || echo 'FARM_SIM_PORT=10086' >> .env
 grep -q '^PGE_SIM_PORT=' .env || echo 'PGE_SIM_PORT=10087' >> .env
 grep -q '^TDENGINE_REST_PORT=' .env || echo 'TDENGINE_REST_PORT=16041' >> .env
 grep -q '^EMS_SRC_DIR=' .env || echo 'EMS_SRC_DIR=/opt/yunhan-ems-src' >> .env
-# 确认备份范围包含 yunhan_ems（用 grep -E '^BACKUP_' .env 检查，勿重复追加）
 grep '^EMS_' .env
 ```
 
-> 服务器 `.env` 中 `EMS_TSDB_PASSWORD`、`SIM_WEB_PASSWORD`、`EMS_SEED_PASSWORD`、
-> `TSDB_ROOT_PASSWORD` 可留空用 compose 演示兜底；正式开放前请显式设置强口令并改密。
+EMS 相关变量（对照 `.env.example` 核对，不要重复追加）：
 
-### 第 2 步：服务器检出 yunhan-ems 源码（供 ems-seed.sh 挂载 demo）
+| 变量 | 默认 / 建议 | 说明 |
+|---|---|---|
+| `EMS_JWT_SECRET` | 必填，`openssl rand -hex 32` | JWT 签名密钥 |
+| `EMS_CHANNEL_SECRET` | 必填，独立随机 | 旧版全局共享通道密钥（v1 兼容用） |
+| `EMS_KEY_WRAP_SECRET` | 必填，独立随机 | 加密 `ems_gateway_key.secret_sealed` 的主密钥。**丢失后已签发密钥全部无法解封，只能重新签发** |
+| `EMS_DB_NAME` | `yunhan_ems` | 共享 PG 中的库名 |
+| `EMS_DEPLOYMENT_MODE` | `saas`（平台）/ `private`（私有化单租户） | `private` 会自动开启单租户，仅按项目隔离 |
+| `EMS_CAPTCHA_ENABLED` | 演示 `false`；**正式开放前改 `true`** | 登录验证码 |
+| `EMS_CORS_ALLOWED_ORIGINS` | `https://ems.yunhanxx.com` | 换成客户实际域名 |
+| `EMS_TSDB_DATABASE` / `USERNAME` / `PASSWORD` | `yunhan_ems` / `yunhan_ems` / 必填强口令 | TDengine 业务库与账号 |
+| `EMS_FARM_PROJECT_ID` / `EMS_PGE_PROJECT_ID` | 由 `ems-seed.sh` 回填 | 模拟器对接的项目 ID |
+| `SIM_WEB_USER` / `SIM_WEB_PASSWORD` | `admin` / 演示 `admin123`，**正式改强口令** | 模拟器 Web 登录账号 |
+| `EMS_SEED_USER` / `EMS_SEED_PASSWORD` | 演示 `admin` / `admin123` | 模拟器自举与 `ems-seed.sh` 调后端用的账号 |
+| `ENFORCE_INITIAL_PASSWORD_CHANGE` | 演示 `false`；正式 `true` | 演示需要保持 `false`（seed 脚本以 `admin/admin123` 登录） |
+| `BACKUP_PG_DBS` / `BACKUP_UPLOAD_VOLUMES` | 含 `yunhan_ems` / `yunhan-ems-upload` | 备份范围，确认已包含 |
+
+### 2.4 服务器检出 EMS 源码（供 `ems-seed.sh` 挂载 `deploy/demo`）
 
 ```bash
-# 服务器 · deploy · 与 Gitee 凭据一致
+# 服务器 · deploy
 git clone https://gitee.com/yunhaninfo/yunhan-ems.git /opt/yunhan-ems-src
-# 若私有仓库：在 URL 中使用具备读权限的凭据，或先配 deploy key
+# 私有仓库则在 URL 中使用具备读权限的凭据，或配置 deploy key
 ```
 
-### 第 3 步：同步基础镜像 + 全局配置
+## 3. 云端部署（GitHub Actions，按顺序）
 
-本地提交推送本仓库后，到 GitHub Actions 依次手动 Run：
+所有部署动作在 GitHub Actions 手动触发，不直接登录服务器改文件。
 
-1. **`Sync Base Images`**（把 `tdengine/tdengine:3.3.6.0`、`python:3.13-slim` 等同步到 TCR；
-   TCR 控制台需先建好 `tdengine`、`python` 仓库）。
-2. **`Deploy Global Config`**（同步 `apps.conf` / `docker-compose.yml` / `nginx/` / `scripts/` /
-   `initdb/` / `.env.example` 并校验 compose 语法、`nginx -t`、已部署应用自检）。
+### 第 1 步：Sync Base Images
 
-> 若 `Deploy Global Config` 失败会自动恢复全局文件，按日志常见是 `.env` 缺必填变量或
-> TCR 缺基础镜像；补齐后重跑。
+把 `postgres:17-alpine`、`redis:7-alpine`、`alpine:3.20`、`tdengine/tdengine:3.3.6.0`、`python:3.13-slim` 同步到 TCR（入参留空用默认列表）。
 
-### 第 4 步：部署 EMS 平台
+### 第 2 步：Deploy Global Config
 
-Actions → **`Deploy yunhan-ems`** → Run workflow（`ref=main`）：
-- 构建 `yunhan-ems-api` / `yunhan-ems-web` 推 TCR；
-- `deploy.sh` 前先跑 `scripts/ensure-ems-db.sh` 建 `yunhan_ems` 库并导入 3 个 PG SQL；
-- `deploy.sh` 启动 `ems-api` / `ems-web`（依赖 `tdengine-init` 建库建账号成功），健康自检 +
-  `https://ems.yunhanxx.com/api/health` 全链路自检；失败自动回滚。
+同步 `apps.conf` / `docker-compose.yml` / `nginx/` / `scripts/` / `initdb/` / `.env.example`，并校验 compose 语法、`nginx -t`、已部署应用自检。失败会自动恢复全局文件；按日志补 `.env` 或基础镜像后重跑。
 
-验证：`https://ems.yunhanxx.com` 打开，账号 `admin / admin123`（演示环境）。
+### 第 3 步：Deploy yunhan-ems
 
-### 第 5 步：导入两个体验场景
+`Actions → Deploy yunhan-ems → Run workflow`（`ref` 默认 `main`，可填 `test/dev/commit`）。流程：构建 `yunhan-ems-api` / `yunhan-ems-web` → 推 TCR → 跑 `scripts/ensure-ems-db.sh`（**新库**建库并导入 3 个 PG SQL）→ `deploy.sh` 启动 `ems-api` / `ems-web`（依赖 `tdengine-init`、`ems-upload-init` 成功）→ 建/补证书 + nginx 站点 → 健康自检与 HTTPS 自检；失败自动回滚容器。
+
+验证：
 
 ```bash
-# 服务器 · deploy · /opt/yunhan-deploy
-bash scripts/ems-seed.sh
+# 本地 · deploy
+curl -fsS https://ems.yunhanxx.com/api/health
+# 浏览器打开 https://ems.yunhanxx.com，演示账号 admin / admin123
 ```
 
-脚本会：起一次性 Python 容器连共享 PG + TDengine，执行
-`demo.py create --scenario farm-energy` 与 `pv-ess-ev-park`（13 + 10 台设备、历史时序、
-阈值联动策略种子），读回两个 `project_id` 回填 `.env` 的 `EMS_FARM_PROJECT_ID` /
-`EMS_PGE_PROJECT_ID`。
+> ⚠ 若该服务器**以前部署过 EMS**（`yunhan_ems` 库已含 `ems_project` 表），`ensure-ems-db.sh` 会跳过导入，`03_yunhan_ems_schema.sql` 里后加的种子（如 6 条内置协议驱动）**不会自动进库**。处理办法见第 9 节「旧库补种子」。
 
-> 注意：`demo.py` 的 M07 重算步骤以 `admin/admin123` 登录后端，因此演示环境需保持
-> `ENFORCE_INITIAL_PASSWORD_CHANGE=false` 且 admin 初始口令未改。
+### 第 4 步：导入两个体验场景
 
-### 第 6 步：部署两个模拟器并验证闭环
+```bash
+# 服务器 · deploy
+cd /opt/yunhan-deploy && bash scripts/ems-seed.sh
+```
 
-Actions → **`Deploy EMS Simulators`** → Run workflow（`ref=main`）：
-构建 `yunhan-ems-simulator` 镜像，依次部署 `yunhan-farm-sim`、`yunhan-pge-sim`。
+做三件事：一次性 Python 容器连共享 PG + TDengine 执行 `demo.py create --scenario farm-energy` 与 `pv-ess-ev-park`（13 + 10 台设备、历史时序、阈值联动策略种子）→ 按 `project_code` 读回 `DEMO-FARM` / `DEMO-PV-ESS-EV` 的 `project_id` 写回 `.env`（`EMS_FARM_PROJECT_ID` / `EMS_PGE_PROJECT_ID`）→ 重启 `sim-farm` / `sim-pge` 加载新项目 ID。脚本按 `project_code` 幂等，可重复执行。
 
-验证闭环：
-1. 打开 `https://farm-sim.yunhanxx.com`（`admin/admin123`），确认 13 台设备自举、
-   「上行上报」正常；对应 EMS 项目（养殖场）设备台账/实时监控可见数据。
-2. 剧本注入舍内温度 35℃ / 氨气 25ppm，等待策略执行器周期（60s）触发
-   「高温→开风机/水帘」，EMS 控制任务 `success`，模拟器「最近下行指令」回执成功。
-3. 打开 `https://pge-sim.yunhanxx.com`，确认光储充园区空调 `adjust 22℃ cool` 闭环。
+### 第 5 步：Deploy EMS Simulators
 
-## 五、边缘计算网关的部署边界
+`Actions → Deploy EMS Simulators → Run workflow`（`ref` 默认 `main`）。构建 `yunhan-ems-simulator` 镜像并部署 `yunhan-farm-sim`、`yunhan-pge-sim` 两个容器，`--auto-connect` 走内网 `http://ems-web:80` 自举：登录 EMS → 建网关 → 签发网关密钥 → 连 WS 下行 → 周期上行。
 
-本仓库（yunhan-deploy）只部署**云端**：EMS API / Web、TDengine、共享 PG/Redis，以及两个演示用模拟器容器。
-**`edge/` 边缘计算网关不部署在云端服务器上**，它是现场设备上的独立二进制（与 `api/` 平级、独立 Cargo workspace）：
+验证：打开 `https://farm-sim.yunhanxx.com` 与 `https://pge-sim.yunhanxx.com`（`admin / admin123`，以 `SIM_WEB_PASSWORD` 为准），确认设备清单、上行上报、最近下行指令有记录；EMS 对应项目下能看到设备与实时数据。
 
-| 形态 | 二进制 | 部署位置 | 说明 |
+### 手工部署 / 回滚备选
+
+```bash
+# 服务器 · deploy：手工重新部署某个应用（一般只在上线排障时用）
+cd /opt/yunhan-deploy && bash scripts/deploy.sh yunhan-ems <12位commit>
+# 模拟器只需重建容器时
+IMAGE_TAG=<当前tag> docker compose up -d --force-recreate sim-farm sim-pge
+# 只读自检（可单独跑）
+bash scripts/selfcheck.sh yunhan-ems
+```
+
+## 4. 路线 B：客户内网单机部署（不使用 yunhan-deploy 平台）
+
+适用：客户没有平台服务器 / 只交付 EMS 一个系统 / 私有化内网。部署入口在 EMS 仓库 `deploy/`（`README.md` 有完整的环境变量、MySQL/PG 切换、备份恢复、HTTPS 说明）：
+
+```bash
+cd yunhan-ems/deploy
+cp .env.example .env      # 按 README 改数据库/Redis 口令、管理员初始口令、JWT/通道/封装密钥
+docker compose up -d      # 默认 MySQL 8.4；切 PostgreSQL 见 README「四、切换到 PostgreSQL」
+```
+
+- 初始化 SQL 在镜像首次启动时由 `deploy/initdb/` 导入（MySQL 版与 PG 版种子一致，含 6 条内置协议驱动）。
+- 单机部署下 `EMS_DEPLOYMENT_MODE` 建议 `private`（隐藏租户，仅项目隔离）。
+- 管理员初始口令来自 `.env`（`TENANT_ADMIN_INITIAL_PASSWORD` / `PLATFORM_ADMIN_INITIAL_PASSWORD`，以 `.env.example` 为准），首次登录按提示改密。
+- 单机部署**不带模拟器**；要演示设备数据，可另起 `ems-sim`（见第 5 节）或接入真实网关（第 6、7 节）。
+- 前端入口、端口、Nginx 规则、常见问题排查均以 `deploy/README.md` 为准（如默认访问 8090）。
+
+## 5. 演示环境：模拟器的运行方式与常用操作
+
+- 两套场景：`demo_farm_energy.yaml`（养殖场，13 设备 / 54 测点）与 `demo_pv_ess_ev_park.yaml`（光储充园区，10 设备 / 48 测点）。拓扑为多级（场区 / 栋舍 / 区域）。
+- 模拟器命令行关键参数（容器由 `entrypoint.sh` 拼接）：`--ems <EMS地址>`、`--username/--password`（自举用）、`--tenant-id`、`--project-id`、`--gateway-device-id`、`--scenario`、`--auto-connect`、`--speed`、`--watch-sse`；上行传输可选 `--uplink-transport http|mqtt`、`--auth-mode jwt|gateway-hmac`。
+- 服务器上以环境变量区分两实例：`SIM_SCENARIO`、`SIM_GATEWAY_ID`、`SIM_PROJECT_ID`、`SIM_WEB_USER`、`SIM_WEB_PASSWORD`（见 `docker-compose.yml` 的 `sim-farm` / `sim-pge`）。
+- 模拟器 Web「新增模拟设备」会调用云端接口自动在 EMS 建同编号设备与测点，但**只存在于内存，容器重启即丢**；要持久新增设备，改 `yunhan-ems-simulator` 仓库的场景 YAML 并重跑部署（见该仓 `docs/15-real-scenarios.md`）。
+- 模拟器容器等价替代「现场边缘」角色，云端不需要、也不应该起 `edge` 容器（第 6 节）。
+
+## 6. 现场边缘网关部署（真实项目）
+
+### 6.1 形态选型
+
+| 形态 | 二进制（`edge/` 独立 Cargo workspace） | 适用与要求 |
+|---|---|---|
+| `thick`（默认） | `edge-gateway` | 本地 72h SQLite 缓存、L0 安全裁决、本地策略与调度、现场协议采集；断网可续传 |
+| `thin` | `edge-gateway-lite` | 只做协议转换 + 内存短缓存 + 上行 + 指令透传；**必须配置 `deployment.safety_owner = "plc"`**，否则拒绝启动；运行前要求 `deployment.profile = "thin"` |
+
+两形态上行报文一致，云端按 `ems_gateway.edge_profile` 决定是否补做数据治理。
+
+### 6.2 硬件与系统
+
+- **仅 Linux**（不支持 Windows 工控机）。交付物是静态 musl 二进制（`x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`）或容器镜像。
+- 推荐设备：工规 ARM64 无风扇盒子，4 核、≥4GB 内存、≥32GB eMMC、2×RJ45、2×RS485（DL/T 645 必须）、9~36V DC、-40~85℃、看门狗；系统 Ubuntu 22.04 LTS / 麒麟 V10 / 统信 UOS。已有现场 Linux 工控机（x86_64）亦可。
+- 软件依赖：无（静态二进制）；运行时只需 systemd 或容器运行时。
+- 单网关测点上限 2000（`collect.max_points`）。
+- 部署位置：项目现场配电间 / 网关柜，直接连现场设备网段。**云端 `yunhan-deploy` 不部署 edge 容器**。
+
+### 6.3 安装与配置
+
+```bash
+# 编译（在 yunhan-ems/edge 目录；需 rust 工具链，见根 rust-toolchain.toml）
+cargo build --release --target aarch64-unknown-linux-musl -p edge-gateway --bin edge-gateway
+# thin 形态用 --bin edge-gateway-lite（或同时编译两个 bin）
+```
+
+1. 安装到网关机，例如 `/opt/yunhan-edge/edge-gateway`，配置目录 `config/`（含 `default.toml`、场景覆盖 `{env}.toml`，`EDGE_ENV` 默认 `dev`，`EDGE_CONFIG_DIR` 默认 `config`，相对工作目录）。
+2. **在 EMS 先登记网关并签发密钥**（第 7 节 7.2 第 2–3 步），把 `device_id` 与发出的 `key_id` / 明文密钥填进配置。
+3. 关键配置项（`edge/config/default.toml`）：
+
+```toml
+[deployment]
+profile = "thick"            # thick / thin；thin 必须另设 safety_owner = "plc"
+
+[device]
+device_id = "LC-EGW-XXXXXX"  # 必须等于 EMS 网关台账 device_id
+
+[cloud]
+endpoint = "https://ems.yunhanxx.com"
+tenant_id = 1
+project_id = <EMS 项目ID>      # 必须与网关登记的项目一致
+channel_enabled = true
+# 二选一：设备级密钥（推荐）
+# 用环境变量 EDGE_CLOUD__KEY_ID / EDGE_CLOUD__DEVICE_SECRET 注入，不要把明文写进仓库
+# 或：mTLS 客户端证书（见下）
+```
+
+环境变量覆盖（`EDGE_` 前缀 + 层级用 `__`）：`EDGE_CLOUD__KEY_ID`、`EDGE_CLOUD__DEVICE_SECRET`、`EDGE_CLOUD__CHANNEL_ENABLED=true`、`EDGE_DEVICE__DEVICE_ID` 等；另有容器扁平变量 `CLOUD_ENDPOINT`、`TENANT_ID`、`PROJECT_ID`、`DEVICE_ID`、`MAC_ADDRESS`、`CHANNEL_SECRET`（注意扁平变量**不含** `KEY_ID` / `DEVICE_SECRET`，走 EDGE_ 前缀那组）。
+
+mTLS 可选：`[cloud] mtls_enabled = true`，`client_cert_path` / `client_key_path` / `ca_cert_path` 成对配置；证书在 EMS 网关「证书」中登记（CN 必须等于 `X-Gateway-Id`，私钥永不上云）。
+
+4. systemd 托管示例（`/etc/systemd/system/yunhan-edge.service`）：
+
+```ini
+[Unit]
+Description=Yunhan EMS Edge Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=yunhan
+WorkingDirectory=/opt/yunhan-edge
+Environment=EDGE_CONFIG_DIR=/opt/yunhan-edge/config
+Environment=EDGE_CLOUD__KEY_ID=<key_code>
+Environment=EDGE_CLOUD__DEVICE_SECRET=<明文密钥>
+ExecStart=/opt/yunhan-edge/edge-gateway
+Restart=always
+RestartSec=5
+# 程序只处理 SIGINT，systemd 默认发 SIGTERM 会直接终止进程；显式声明走优雅退出
+KillSignal=SIGINT
+
+[Install]
+WantedBy=multi-user.target
+```
+
+（程序只处理 SIGINT 退出，无 HTTP 健康端点；用 `systemctl status` / 进程 + 云端在线状态判断存活。）
+
+5. 启动后先自检身份（返回身份、密钥作用域、项目、服务端时间）：
+
+```bash
+# 在网关机上：用当前密钥按 v2 规则签名后请求
+GET https://ems.yunhanxx.com/edge/v1/identity
+X-Gateway-Id / X-Key-Id / X-Timestamp / X-Nonce / X-Gateway-Sign
+```
+
+网关会拉 `/ems/gateways/config`（点位表 / 驱动 / 采集周期）与 `/ems/gateways/strategy/snapshot`（策略快照），按云端的 `ems_gateway.edge_profile` 与台账运行。
+
+### 6.4 容器方式（可选）
+
+当前仓库**没有 Dockerfile / 镜像流水线**；docker 化需要自行构建多架构镜像（`buildx` amd64+arm64，运行镜像用 distroless/alpine）。必须注意：
+
+| 项 | 要求 |
+|---|---|
+| 网络 | `network_mode: host`（或 macvlan），否则采不到现场设备网段 |
+| 串口 | DL/T 645 需 `--device=/dev/ttyS0`（或 compose `devices:`） |
+| 卷 | `/var/lib/edge`（SQLite 缓存）、`/etc/edge/strategy`、`/etc/edge/upgrade`、`/etc/edge/certs` 必须挂卷 |
+| 停止信号 | 必须写 `STOPSIGNAL SIGINT`，否则 `docker stop` 等 10s 后 SIGKILL |
+| 健康检查 | 无 HTTP 端点，只能用进程/状态文件探测 |
+| 硬件看门狗 | 需 `--device=/dev/watchdog` 或宿主机承担 |
+
+正式交付优先「工规网关 + systemd 二进制」；客户已有容器平台时再选镜像方式。
+
+## 7. 客户设备接入（设备怎么进 EMS）
+
+### 7.1 接入模型（先明确三件事）
+
+1. **云端不直连现场设备**：Modbus / IEC 104 / OPC UA / DL 645 只在现场边缘网关监听；设备要么挂在网关下（RS485 / 现场网口），要么自带通信模组当「单设备网关」。
+2. **任何数据源在 EMS 里都必须有一条 `ems_gateway` 记录**（真实网关、单设备网关、模拟器都算），并持有该网关的接入密钥。
+3. **设备（`ems_device`）通过 `gateway_id` 归属到网关**；设备本身不存密钥（RS485 下挂设备的信任边界在网关）。
+
+### 7.2 标准接入流程（真实项目，按顺序）
+
+| 步 | 在哪做 | 填什么 | 落库 / 接口 |
 |---|---|---|---|
-| `thick` 边缘计算网关（默认） | `edge-gateway` | 项目现场工控机 / ARM 网关（Linux） | 本地 72h SQLite 缓存、L0 安全熔断、策略与调度、Modbus / IEC 104 / OPC UA / DL/T 645 采集 |
-| `thin` 轻量采集网关 | `edge-gateway-lite` | 现场轻量采集盒 | 只做协议转换 + 内存短缓存 + 上行；L0 留在 PLC / 设备侧，必须显式 `safety_owner = "plc"` |
+| 1 | EMS「资产与采集 → 拓扑」 | 先建拓扑（多场区 → 栋舍 → 区域，可多级） | `ems_topology_node` |
+| 2 | 「资产与采集 → 网关」→ 新增网关 | **设备标识** `deviceId`（`LC-EGW-{MAC后6位}`，与网关配置 `device.device_id` 必须一致）、名称、安装位置、部署形态 `thick/thin`、离线缓存小时 | `ems_gateway` |
+| 3 | 网关列表行内「密钥」→ 签发密钥 | 作用域选「网关级」或「设备级」（设备级必须选本网关下设备）；有效期天数；备注。**明文密钥只在弹窗显示一次**，立即写入网关 `EDGE_CLOUD__KEY_ID` / `EDGE_CLOUD__DEVICE_SECRET` | `POST /ems/gateways/{id}/keys` → `ems_gateway_key` |
+| 4 | 网关本机配置并启动 | 第 6.3 节配置；先 `GET /edge/v1/identity` 自检 | — |
+| 5 | EMS「设备台账」→ 新增设备 | 设备编号 `deviceCode`（项目内唯一）、名称、类型、拓扑节点、**所属网关**、通信协议（下拉：6 类协议码，可手输旧值） | `ems_device` |
+| 6 | 设备详情 → 测点 → 新增 | 测点编码、数据类型、单位、采集周期，**启用绑定**：驱动编码（下拉：内置 6 驱动 + 租户自建）、协议地址（如 `40001` / `HR:100`，按驱动格式）、绑定数据类型、读写权限、倍率、偏移 | `ems_point.binding` |
+| 7 | 网关侧确认 | 网关拉 `/ems/gateways/config` 拿到点位表并开始轮询；EMS 设备在线、实时数据出现 | — |
 
-业务上边缘网关部署在**项目现场**（养殖场 / 园区的配电间或网关柜），负责采集现场设备并本地裁决，
-与云端走与模拟器相同的北向协议：上行 `POST https://ems.yunhanxx.com/ems/tsdata/ingest`（HMAC 签名，厚/薄形态报文一致），
-下行 `wss://ems.yunhanxx.com/ws/ems/v1`（指令下发 + `commandAck` 回执）。现场只需把 `edge/config/default.toml` 的
-`cloud.endpoint` 指向云端域名，并在 EMS「资产与采集 → 网关」登记网关、签发接入密钥（`ems_gateway_key`）。
+> 注意两个名字别填混：**网关的 `deviceId`**（`ems_gateway.device_id`）与**设备的 `deviceCode`**（`ems_device.device_code`）是两套标识。
+> 设备不选网关也能保存（`ems_device.gateway_id` 可空），但不会有采集数据——交付清单应写死「设备必须绑网关」。
+> 设备级密钥只能写它绑定设备的测点（上行校验 `ensure_device_scope`）；设备必须属于密钥所属网关才能签发（`ensure_device_under_gateway`）。
 
-演示环境的两个模拟器容器（`sim-farm` / `sim-pge`）**等价替代现场边缘角色**：它们直接完成「模拟设备 → 上行 →
-EMS 策略判定 → 下行指令 → 回执」闭环，所以本仓库不需要、也不应在云端额外起 edge 容器。
-若需演示真实 edge 采集链路，可在现场机（或服务器旁挂的 Linux 机）运行 `edge-gateway` 采集模拟器暴露的南向从站或真实设备，
-上行指向云端 EMS；这属于现场侧部署，不进 `docker-compose.yml`。
+### 7.3 协议与驱动
 
-## 六、回滚与排障
+- 设备「通信协议」可选 `modbus / opcua / iec104 / dl645 / mqtt / sunspec`（来自 `GET /ems/protocol-drivers/kinds`）。
+- 测点「驱动编码」来自 `ems_protocol_driver`：6 个平台内置驱动（`modbus-tcp`、`iec104`、`opcua`、`dl645`、`mqtt`、`sunspec`，`tenant_id=0`，只读，含 `capabilities` 与 `config_schema`）+ 租户自建驱动（`POST/PUT/DELETE /ems/protocol-drivers`，编码与协议类型创建后不可改，唯一索引含软删行）。
+- 能力如实标注：`dl645`、`sunspec` 只读（`write=false`）；`opcua` 支持读/写/订阅/浏览；`modbus-tcp` 读/写；`iec104` 读/写/订阅。
+- 命名差异：设备 `protocol` 用 `modbus` 等短码，测点驱动编码用 `modbus-tcp`，演示场景里还有 `modbus_tcp` / `bacnet_ip` 等历史写法——只影响展示，按界面下拉选即可。
 
-- **应用回滚**：Actions → `Rollback` → `app` 填 `yunhan-ems` / `yunhan-farm-sim` /
-  `yunhan-pge-sim`，`tag` 留空回上一版或填历史 12 位 SHA。
-- **模拟器自举失败**：多为 `EMS_FARM_PROJECT_ID` / `EMS_PGE_PROJECT_ID` 未回填或
-  `EMS_SEED_USER` / `EMS_SEED_PASSWORD` 不对；核对 `.env` 后
-  `IMAGE_TAG=<当前tag> docker compose up -d --force-recreate sim-farm sim-pge`。
-- **导入场景报错**：先看 `bash scripts/ems-seed.sh` 输出；若 PG 未建库先单独跑
-  `(set -a; . ./.env; set +a; bash scripts/ensure-ems-db.sh)`；TDengine 不可达会整体中止，
-  不会留下「关系库删了、时序没删」。
-- **证书 / HTTPS 自检失败**：确认 3 条 A 记录已生效；必要时 Actions 手动 Run `Setup SSL`。
-- **资源水位**：`bash scripts/resource-report.sh`（新增 TDengine 768m 上限后仍应在 4C4G 预算内，
-  实测常驻约 2.1G）。
+### 7.4 设备「直连」场景的处理
+
+| 设备能力 | 做法 |
+|---|---|
+| 设备自带 4G/以太网，可发 HTTP | 在 EMS 把它登记为**单设备网关**（`deviceId` 用设备序列号，如 `DTU-<SN>`），把该设备 `gateway_id` 指向它，签发**设备级密钥**（scope=device）；固件按 v2 规则签名 `POST /edge/v1/tsdata/ingest`。密钥只能写该设备测点 |
+| 设备可发 MQTT | 走 MQTT 上行（`ems.mqtt.enabled=true`，主题 `{prefix}/{projectId}/tsdata/ingest`）。**无独立签名**，安全完全依赖 Broker 账号 + ACL 按项目隔离主题；默认关闭，不作为默认交付 |
+| 设备只有 RS485 / Modbus 等现场口 | 只能经现场边缘网关采集，设备本身无密钥 |
+| 想「设备不经任何登记直接传到云」 | **不支持**。云端没有现场协议监听，也没有匿名/免登记通道 |
+
+### 7.5 三类凭据与安全机制（已实现）
+
+| 凭据 | 用法 | 说明 |
+|---|---|---|
+| 设备级密钥（推荐） | `X-Gateway-Id` + `X-Key-Id` + `X-Timestamp` + `X-Nonce` + `X-Gateway-Sign`，签名串 `edge:v2:{gateway}:{key_id}:{ts}:{nonce}`（hex HMAC-SHA256） | 上行 `/edge/v1/**`、`/ems/tsdata/ingest`、配置/策略拉取、WS 下行 `/ws/ems/v1` 均支持；可按网关单独吊销 |
+| mTLS 客户端证书 | 证书 CN 必须等于 `X-Gateway-Id`，指纹在台账、有效期内 | 在 EMS 网关「证书」登记/轮换/吊销；私钥永不上云；被吊销后握手立即拒绝 |
+| 全局共享密钥（v1 兼容） | 无 `X-Key-Id`，签名串 `{gateway}:{ts}` | 仅兼容存量网关；`ems.gateway_allow_legacy_secret=false` 可整体关闭（生产建议关） |
+
+- 防重放：`X-Timestamp` 时间窗默认 ±300s（超窗返回 `GatewayClockSkew`，提示校时）；`X-Nonce` 服务端去重。WS 下行同样带 `key_id` + `nonce`。
+- 隔离防篡改：租户 / 项目 / 设备范围由**服务端按网关台账回写**，客户端自报只做一致性校验。
+- 密钥存储：`ems_gateway_key.secret_sealed` 为 AES-256-GCM 密文（主密钥 `EMS_KEY_WRAP_SECRET`），库里只留末 4 位 `secret_hint`；接口与日志均不输出明文；明文只在签发/轮换响应中出现一次。
+- 生命周期：「网关 → 密钥」支持 签发 → 轮换（旧钥进入宽限期，默认 24h）→ 吊销（立即失效）；可设有效期（到期前 30 天标「即将到期」）。
+- 权限：密钥/网关/设备写操作挂 `ems:asset:edit`，读挂 `ems:asset:list`。
+
+### 7.6 常见接入失败对照
+
+| 现象 / 报错 | 原因 | 处理 |
+|---|---|---|
+| `401` 缺签名头 / 凭据无效 | 密钥与网关不匹配、`X-Key-Id` 填错、密钥已吊销/过期、`deviceId` 与台账不一致 | 核对 `device_id`、`key_id`、密钥明文；必要时轮换重签 |
+| `GatewayClockSkew`（时间戳超窗） | 网关机时钟偏差 >300s | 开 NTP，校准系统时间 |
+| 设备级密钥报「设备不属于网关」 | 签发时选的设备没绑到该网关，或选错设备 | 先把设备 `gateway_id` 改到该网关，再签发 |
+| 网关已上报但设备无数据 | 设备未绑网关 / 设备 `protocol`、测点 `binding` 与网关配置不一致 / 点位未在网关配置 | 按 7.2 第 5–7 步补齐；网关拉取 `/ems/gateways/config` |
+| 返回 `401002 项目未启用该业务模块：…` | 项目 `enabled_modules` 白名单不含该模块（P2 功能开通边界） | 项目设置中补该模块或置空（空=全量）；详见 `docs/menu-architecture.md` 第 6 节 |
+| 上行 `401` 但签名正确 | 后端 `ems.channel_secret` / `KEY_WRAP_SECRET` 配错或主密钥被换过（解封失败） | 检查服务端密钥；主密钥变更需重新签发全部网关密钥 |
+
+### 7.7 旧库补种子（协议驱动）
+
+全新库导入 `03_yunhan_ems_schema.sql` 会自动带 6 条 `ems_protocol_driver` 内置行；**已存在的库**不会补。处理：
+
+```bash
+# 服务器 · deploy：从仓库快照里取出 ems_protocol_driver 的 insert 语句执行（或用 psql -f 手工导那几行）
+grep -n "insert into ems_protocol_driver" -A 8 /opt/yunhan-deploy/initdb/postgres/sql/ems/03_yunhan_ems_schema.sql | head -20
+```
+
+随后用 `admin` 登录 EMS，打开任一设备详情 → 测点，驱动编码下拉应出现 6 项。
+
+## 8. 验收清单（交付前逐项打勾）
+
+| # | 检查项 | 方法 | 通过标准 |
+|---|---|---|---|
+| 1 | 云端平台健康 | `curl -fsS https://ems.yunhanxx.com/api/health`；`bash scripts/selfcheck.sh yunhan-ems` | 200；自检退出码 0 |
+| 2 | 三个应用部署成功 | `docker ps`（`yunhan-ems-api`、`yunhan-ems-web`、`yunhan-tdengine`、`yunhan-farm-sim`、`yunhan-pge-sim` healthy） | 全部 healthy |
+| 3 | 演示场景导入 | `bash scripts/ems-seed.sh` 输出 `DEMO-FARM=… DEMO-PV-ESS-EV=…`；EMS 项目列表出现两项目 | 两项目可切换 |
+| 4 | 设备台账齐全 | EMS 养殖场项目设备 13 台 / 光储充 10 台 | 与场景一致 |
+| 5 | 实时数据上报 | EMS 实时监控/驾驶舱：养殖场 54 测点、光储充 48 测点有值且在更新 | 测点覆盖完整、数值在刷新 |
+| 6 | 策略与指令闭环 | 模拟器 Web 注入超阈值（如舍温 35℃/氨气 25ppm），等策略周期（约 60s） | EMS 控制任务 `success`，模拟器「最近下行指令」有回执 `commandAck success` |
+| 7 | 模块边界（P2） | 将某项目 `enabled_modules` 临时设为不含某模块，调该模块接口 | 返回 `401002`；恢复/置空后 200 |
+| 8 | 协议驱动 | 设备表单「通信协议」下拉 6 项；测点「驱动编码」下拉 6 项（+自建） | 可选中、可保存 |
+| 9 | 网关密钥 | 「网关 → 密钥」签发一把 → 轮换 → 吊销 | 明文只出现一次；吊销后旧钥立即被拒 |
+| 10 | 边缘接入（有现场网关时） | 网关 `GET /edge/v1/identity` 返回身份与项目；EMS 网关心跳/在线状态 | 身份正确、在线 |
+| 11 | 资源水位 | `bash scripts/resource-report.sh` | 内存/磁盘在预算内（4C4G 参考：常驻约 2.1G） |
+| 12 | 备份 | 触发 `Backup` workflow 或 `bash scripts/backup.sh`，检查 `/var/backups/yunhan` | 含 `yunhan_ems` PG 导出与 `yunhan-ems-upload`；**不含 TDengine** |
+| 13 | 正式化安全（仅生产） | 见 9.4 | 改密、开验证码、强制改密、关闭共享密钥 |
+
+## 9. 运维
+
+### 9.1 日志与排障
+
+```bash
+# 服务器 · deploy
+cd /opt/yunhan-deploy
+docker logs --tail 200 yunhan-ems-api
+docker logs --tail 100 yunhan-farm-sim
+bash scripts/selfcheck.sh yunhan-ems          # 只读自检：tag/容器/健康/HTTPS
+bash scripts/resource-report.sh               # CPU / 内存 / 磁盘 / 容器占用
+```
+
+- **证书 / HTTPS 失败**：确认 DNS 已解析到服务器；必要时 `Actions → Setup SSL`；或 `服务器 · root` 执行 `cd /opt/yunhan-deploy && bash scripts/setup-ssl.sh --all`（改了 `scripts/setup-ssl.sh` 需重跑 `install-ssl-helper.sh`）。
+- **模拟器自举失败**：多为 `EMS_FARM_PROJECT_ID` / `EMS_PGE_PROJECT_ID` 未回填，或 `EMS_SEED_USER` / `EMS_SEED_PASSWORD` 不对；核对 `.env` 后 `IMAGE_TAG=<当前tag> docker compose up -d --force-recreate sim-farm sim-pge`。
+- **导入场景报错**：先看 `ems-seed.sh` 输出；若 PG 未建库先跑 `(set -a; . ./.env; set +a; bash scripts/ensure-ems-db.sh)`；TDengine 不可达会整体中止（不会留下「关系库删了、时序没删」）。
+- **后端慢 SQL 日志**：dev 环境慢查询阈值打印 `WARN summary="SELECT …"` 属正常提示，不是错误。
+
+### 9.2 备份与恢复
+
+- 备份范围（`scripts/backup.sh`，由 `Backup` workflow 定时/手动）：PostgreSQL 各库（含 `yunhan_ems`）`pg_dump -Fc`、Redis RDB、上传卷 tar.gz、`.env`；保留 `BACKUP_KEEP_DAYS` 天；落在 `/var/backups/yunhan`，**未接异地/对象存储**。
+- ⚠ **TDengine 时序数据不在备份范围**，演示环境可接受；生产需要另行备份（或明确告知客户重建历史代价）。
+- 应用回滚：`Actions → Rollback`，`app` 填 `yunhan-ems` / `yunhan-farm-sim` / `yunhan-pge-sim`，`tag` 留空回上一版或填历史 12 位 SHA（`deploy.sh` 若健康自检失败也会自动回滚容器）。
+
+### 9.3 升级与变更
+
+1. 代码合入 `main`（`yunhan-ems` / `yunhan-ems-simulator` / `yunhan-deploy`）。
+2. 若改了结构/种子：确认 MySQL 与 PG 两版 `03_yunhan_ems_schema.sql` 同步，并把 PG 版同步到 `yunhan-deploy/initdb/postgres/sql/ems/`（首次建库用）。
+3. Actions：`Deploy Global Config`（改了 nginx/compose/scripts/initdb 时）→ `Deploy yunhan-ems`（或 `Deploy EMS Simulators`）。
+4. 升级后跑第 8 节验收关键项。
+
+### 9.4 正式开放前的安全清单
+
+| 项 | 演示默认 | 正式要求 |
+|---|---|---|
+| 管理员口令 | `admin / admin123` | 全部改强口令；`ENFORCE_INITIAL_PASSWORD_CHANGE=true` |
+| 登录验证码 | `EMS_CAPTCHA_ENABLED=false` | `true` |
+| 模拟器 Web 口令 | `admin123` | 改 `SIM_WEB_PASSWORD`（或不对外暴露模拟器） |
+| 旧版共享通道密钥 | 允许（v1 兼容） | 全部网关改设备级密钥后，服务端关闭 `gateway_allow_legacy_secret` |
+| 安全组 | 22 对 0.0.0.0 | 22 限固定 IP；80/443 按需 |
+| 租户隔离 | `EMS_DEPLOYMENT_MODE=saas` | 私有化部署设 `private` 并理解「仅项目隔离」 |
+| 备份 | 仅本机 | 至少加一份异地/对象存储 |
+
+## 10. 附录
+
+### A. 关键路径速查
+
+| 位置 | 说明 |
+|---|---|
+| `yunhan-deploy/docker-compose.yml` | EMS / TDengine / 模拟器服务定义与端口、卷、健康检查 |
+| `yunhan-deploy/apps.conf` | 应用注册（域名、端口变量、健康路径），`deploy.sh` 与 SSL 按此识别 |
+| `yunhan-deploy/nginx/conf.d/yunhan-ems.conf` 等 3 个 | 各域名站点与 WS 透传（换客户域名改 `server_name`、证书路径与 `.env` 中 `EMS_CORS_ALLOWED_ORIGINS`） |
+| `yunhan-deploy/scripts/{ensure-ems-db,ems-seed,selfcheck,deploy,backup,resource-report}.sh` | 建库 / 场景种子 / 自检 / 部署 / 备份 / 资源 |
+| `yunhan-deploy/.github/workflows/{sync-base,deploy-global,deploy-yunhan-ems,deploy-ems-simulators,rollback,setup-ssl,backup}.yml` | 全部手动或定时工作流 |
+| `yunhan-ems/deploy/README.md` | 路线 B 单机 compose 部署（MySQL / PG、环境变量、备份恢复、HTTPS、排障） |
+| `yunhan-ems/edge/config/default.toml` 与 `edge/crates/edge-gateway` | 现场边缘配置与二进制 |
+| `yunhan-ems/api/yunhan-ems-api/src/handlers/{edge.rs,ems/channel.rs,ems/gateway_key.rs,ems/gateway_cert.rs}` | 机对机通道 / WS 下行 / 密钥 / 证书接口 |
+| `yunhan-ems/api/yunhan-ems-api/src/middleware.rs` | 网关三种凭据的验签与防重放 |
+
+### B. 已知边界（请如实告知实施与客户）
+
+1. **旧库不补种子**：`ensure-ems-db.sh` 只对全新库导入 SQL；已有库缺新种子需手工补（第 7.7 节）。
+2. **TDengine 不在备份范围**；备份只到本机 `/var/backups/yunhan`。
+3. **演示默认是「能跑」不是「能公开」**：admin 口令、验证码、模拟器口令、legacy 共享密钥都要按 9.4 收紧。
+4. **`/ems/gateways/config` 按项目下发全部点位**（未按网关筛选）；同项目多网关、不同网关接不同设备时，网关侧只处理自己配置的设备。
+5. **无 edge Dockerfile / 镜像流水线**；交付用二进制 + systemd，容器化需自建镜像并注意 6.4 的约束。
+6. **mTLS 只有网关级，没有设备级证书**；设备级只有 HMAC 密钥。
+7. **`ems_device.gateway_id` 可空**，不绑网关能保存但不会有数据。
+8. **模拟器 Web 新增设备是内存态**，容器重启丢失；持久化改场景 YAML 重部署。
+9. **命名不统一**：设备协议短码（`modbus`）与驱动编码（`modbus-tcp`）不同名；演示种子有历史写法（`modbus_tcp` / `bacnet_ip`）。
+10. **模拟器账号 ≠ 模拟器 Web 登录账号**：`--username/--password` 是自举到 EMS 用的账号，Web 登录用 `SIM_WEB_USER` / `SIM_WEB_PASSWORD`。
