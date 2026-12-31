@@ -1944,6 +1944,41 @@ CREATE UNIQUE INDEX uk_ems_driver_code ON ems_protocol_driver (driver_code);
 
 CREATE INDEX idx_ems_driver_kind ON ems_protocol_driver (protocol_kind, run_status);
 
+-- 平台内置协议驱动（tenant_id=0，全租户只读）
+-- 这张表是测点 binding.driver（驱动编码）的登记簿：平台装了哪些驱动、各支持
+-- 读 / 写 / 订阅 / 浏览中的哪些能力、连接参数有哪些字段。前端据此做下拉与表单，
+-- 把「凭记忆手打驱动编码」变成「从清单里选」。
+-- run_status 内置行记 online：驱动随边缘网关固件发布、登记即视为可用；
+-- 租户外挂驱动的运行状态由驱动进程心跳刷新，默认 offline。
+-- 唯一键 uk_ems_driver_code 全局生效：租户自建驱动编码不得与内置行重名。
+INSERT INTO ems_protocol_driver
+  (tenant_id, project_id, driver_code, driver_name, protocol_kind, driver_version, endpoint, capabilities, config_schema, run_status, status, del_flag, create_by, create_time, remark)
+VALUES
+  (0, null, 'modbus-tcp', 'Modbus TCP 驱动', 'modbus', '1.0.0', null,
+   '{"read":true,"write":true,"subscribe":false,"browse":false}',
+   '{"type":"object","properties":{"host":{"type":"string","title":"主机/IP"},"port":{"type":"integer","title":"端口","default":502},"unitId":{"type":"integer","title":"从站地址","default":1},"timeoutMs":{"type":"integer","title":"超时(ms)","default":1000}},"required":["host","port","unitId"]}',
+   'online', '0', '0', 'admin', now(), '内置驱动（随边缘网关固件发布）：支持 FC01/02/03/04 读与 FC05/06/15/16 写'),
+  (0, null, 'iec104', 'IEC 104 驱动', 'iec104', '1.0.0', null,
+   '{"read":true,"write":true,"subscribe":true,"browse":false}',
+   '{"type":"object","properties":{"host":{"type":"string","title":"主机/IP"},"port":{"type":"integer","title":"端口","default":2404},"commonAddress":{"type":"integer","title":"公共地址","default":1}},"required":["host","port","commonAddress"]}',
+   'online', '0', '0', 'admin', now(), '内置驱动（随边缘网关固件发布）：总召读 / 突发上送订阅 + 遥控写'),
+  (0, null, 'opcua', 'OPC UA 驱动', 'opcua', '1.0.0', null,
+   '{"read":true,"write":true,"subscribe":true,"browse":true}',
+   '{"type":"object","properties":{"endpointUrl":{"type":"string","title":"端点 URL","default":"opc.tcp://127.0.0.1:4840"},"securityPolicy":{"type":"string","title":"安全策略","enum":["None","Basic256Sha256"]},"username":{"type":"string","title":"用户名"},"password":{"type":"string","title":"密码"}},"required":["endpointUrl"]}',
+   'online', '0', '0', 'admin', now(), '内置驱动（随边缘网关固件发布）：读 / 写 / 订阅 / 地址空间浏览'),
+  (0, null, 'dl645', 'DL/T 645 电表驱动', 'dl645', '1.0.0', null,
+   '{"read":true,"write":false,"subscribe":false,"browse":false}',
+   '{"type":"object","properties":{"port":{"type":"string","title":"串口设备","default":"/dev/ttyS0"},"baudRate":{"type":"integer","title":"波特率","enum":[1200,2400,4800,9600,19200,38400]},"meterAddress":{"type":"string","title":"表地址（12 位 BCD）"}},"required":["port","meterAddress"]}',
+   'online', '0', '0', 'admin', now(), '内置驱动（随边缘网关固件发布）：DL/T 645-2007 只读，写能力未实现'),
+  (0, null, 'mqtt', 'MQTT 驱动', 'mqtt', '1.0.0', null,
+   '{"read":true,"write":true,"subscribe":true,"browse":false}',
+   '{"type":"object","properties":{"brokerUrl":{"type":"string","title":"Broker 地址","default":"mqtt://127.0.0.1:1883"},"topic":{"type":"string","title":"订阅主题","default":"device/#"},"qos":{"type":"integer","title":"QoS","enum":[0,1,2]},"clientId":{"type":"string","title":"客户端 ID"}},"required":["brokerUrl","topic"]}',
+   'online', '0', '0', 'admin', now(), '云端 MQTT 上行见 ems.mqtt 配置；现场设备侧 MQTT 订阅驱动需外挂'),
+  (0, null, 'sunspec', 'SunSpec 光伏逆变器驱动', 'sunspec', '1.0.0', null,
+   '{"read":true,"write":false,"subscribe":false,"browse":true}',
+   '{"type":"object","properties":{"host":{"type":"string","title":"主机/IP"},"port":{"type":"integer","title":"端口","default":502},"modelId":{"type":"integer","title":"SunSpec 模型 ID","default":103}},"required":["host","port"]}',
+   'online', '0', '0', 'admin', now(), '协议已登记：SunSpec Modbus 只读 + 模型浏览；现场驱动需外挂');
+
 -- ----------------------------
 -- 21、AI 模型版本表（PRD 3.13.3.4）
 --
