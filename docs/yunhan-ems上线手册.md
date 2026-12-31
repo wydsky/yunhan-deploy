@@ -145,6 +145,8 @@ cd /opt/yunhan-deploy && bash scripts/ems-seed.sh
 
 做三件事：一次性 Python 容器连共享 PG + TDengine 执行 `demo.py create --scenario farm-energy` 与 `pv-ess-ev-park`（13 + 10 台设备、历史时序、阈值联动策略种子）→ 按 `project_code` 读回 `DEMO-FARM` / `DEMO-PV-ESS-EV` 的 `project_id` 写回 `.env`（`EMS_FARM_PROJECT_ID` / `EMS_PGE_PROJECT_ID`）→ 重启 `sim-farm` / `sim-pge` 加载新项目 ID。脚本按 `project_code` 幂等，可重复执行。
 
+> 场景定义来自服务器上的 `/opt/yunhan-ems-src`（`EMS_SRC_DIR`）。若演示场景本身有改动（例如项目显示名、新增设备/测点），先在该目录执行 `git pull` 再跑 `ems-seed.sh`；`demo.py create` 会**先删后建**同场景演示项目，因此 `project_id` 会变，脚本已负责回写 `.env` 并重启两个模拟器容器。
+
 ### 第 5 步：Deploy EMS Simulators
 
 `Actions → Deploy EMS Simulators → Run workflow`（`ref` 默认 `main`）。构建 `yunhan-ems-simulator` 镜像并部署 `yunhan-farm-sim`、`yunhan-pge-sim` 两个容器，`--auto-connect` 走内网 `http://ems-web:80` 自举：登录 EMS → 建网关 → 签发网关密钥 → 连 WS 下行 → 周期上行。
@@ -181,6 +183,7 @@ docker compose up -d      # 默认 MySQL 8.4；切 PostgreSQL 见 README「四�
 ## 5. 演示环境：模拟器的运行方式与常用操作
 
 - 两套场景：`demo_farm_energy.yaml`（养殖场，13 设备 / 54 测点）与 `demo_pv_ess_ev_park.yaml`（光储充园区，10 设备 / 48 测点）。拓扑为多级（场区 / 栋舍 / 区域）。
+- 场景导入后在 EMS 项目选择器里的显示名与顺序：第一个 **云瀚智慧养殖场**（`DEMO-FARM`，登录后默认项目）、第二个 **云瀚光储充一体化零碳园区**（`DEMO-PV-ESS-EV`）。项目清单按 `project_id` 升序返回，`ems-seed.sh` 先建养殖场再建光储充，因此默认项目即养殖场。
 - 模拟器命令行关键参数（容器由 `entrypoint.sh` 拼接）：`--ems <EMS地址>`、`--username/--password`（自举用）、`--tenant-id`、`--project-id`、`--gateway-device-id`、`--scenario`、`--auto-connect`、`--speed`、`--watch-sse`；上行传输可选 `--uplink-transport http|mqtt`、`--auth-mode jwt|gateway-hmac`。
 - 服务器上以环境变量区分两实例：`SIM_SCENARIO`、`SIM_GATEWAY_ID`、`SIM_PROJECT_ID`、`SIM_WEB_USER`、`SIM_WEB_PASSWORD`（见 `docker-compose.yml` 的 `sim-farm` / `sim-pge`）。
 - 模拟器 Web「新增模拟设备」会调用云端接口自动在 EMS 建同编号设备与测点，但**只存在于内存，容器重启即丢**；要持久新增设备，改 `yunhan-ems-simulator` 仓库的场景 YAML 并重跑部署（见该仓 `docs/15-real-scenarios.md`）。
@@ -371,7 +374,7 @@ grep -n "insert into ems_protocol_driver" -A 8 /opt/yunhan-deploy/initdb/postgre
 |---|---|---|---|
 | 1 | 云端平台健康 | `curl -fsS https://ems.yunhanxx.com/api/health`；`bash scripts/selfcheck.sh yunhan-ems` | 200；自检退出码 0 |
 | 2 | 三个应用部署成功 | `docker ps`（`yunhan-ems-api`、`yunhan-ems-web`、`yunhan-tdengine`、`yunhan-farm-sim`、`yunhan-pge-sim` healthy） | 全部 healthy |
-| 3 | 演示场景导入 | `bash scripts/ems-seed.sh` 输出 `DEMO-FARM=… DEMO-PV-ESS-EV=…`；EMS 项目列表出现两项目 | 两项目可切换 |
+| 3 | 演示场景导入 | `bash scripts/ems-seed.sh` 输出 `DEMO-FARM=… DEMO-PV-ESS-EV=…`；EMS 项目列表依次为「云瀚智慧养殖场」「云瀚光储充一体化零碳园区」 | 两项目可切换，默认进入养殖场 |
 | 4 | 设备台账齐全 | EMS 养殖场项目设备 13 台 / 光储充 10 台 | 与场景一致 |
 | 5 | 实时数据上报 | EMS 实时监控/驾驶舱：养殖场 54 测点、光储充 48 测点有值且在更新 | 测点覆盖完整、数值在刷新 |
 | 6 | 策略与指令闭环 | 模拟器 Web 注入超阈值（如舍温 35℃/氨气 25ppm），等策略周期（约 60s） | EMS 控制任务 `success`，模拟器「最近下行指令」有回执 `commandAck success` |
