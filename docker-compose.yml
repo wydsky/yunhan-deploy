@@ -572,6 +572,12 @@ services:
         echo "[tdengine-init] 建账号 $$TSDB_USERNAME"
         out=$$(sql "CREATE USER $$TSDB_USERNAME PASS '$$TSDB_PASSWORD'")
         echo "$$out" | grep -Eq '"code":(0|848)'
+        # TDengine 3.3 新建账号默认无任何库权限（CREATE USER 不带授权），
+        # 不授权时 backend 读写时序、以及 INSERT ... USING st_device_metric
+        # 自动建子表都会失败（报 Table does not exist）。GRANT 可重复执行。
+        echo "[tdengine-init] 授予账号 $$TSDB_USERNAME 对 $$TSDB_DATABASE 的权限"
+        out=$$(sql "GRANT ALL ON $$TSDB_DATABASE.* TO $$TSDB_USERNAME")
+        echo "$$out" | grep -q '"code":0'
         out=$$(curl -sS -u "$$TSDB_USERNAME:$$TSDB_PASSWORD" --data-binary "SHOW DATABASES" http://tdengine:6041/rest/sql)
         echo "$$out" | grep -q '"code":0'
         echo "[tdengine-init] 完成"

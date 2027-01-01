@@ -14,7 +14,7 @@ CREATE TABLE sys_tenant (
   expire_time timestamp,
   status char(1) default '0',
   plan_code varchar(32) default 'free',
-  deploy_mode smallint default 0,
+  deploy_mode integer default 0,
   trial_ends_at timestamp,
   max_projects integer default 0,
   max_users integer default 0,
@@ -3556,7 +3556,7 @@ CREATE INDEX idx_brand_domain ON sys_brand_config (custom_domain, domain_verifie
 insert into sys_brand_config
   (tenant_id, site_name, brand_subtitle, brand_desc, logo_url, favicon_url, primary_color, footer_text, email_signature, custom_domain, domain_verified, updated_by, create_time, update_time)
 values
-  (1, '云瀚', '管理控制台', '统一身份、权限与配置的管理中枢', '', '', '', 'Copyright © 2026 云瀚 Yunhan. All Rights Reserved.', '云瀚团队', '', 0, 'system', 0, 0);
+  (1, '云瀚能源管理系统', '管理控制台', '统一身份、权限与配置的管理中枢', '', '', '', 'Copyright © 2026 云瀚 Yunhan. All Rights Reserved.', '云瀚团队', '', 0, 'system', 0, 0);
 CREATE UNIQUE INDEX uk_puser_name ON sys_platform_user ((CASE WHEN del_flag = '0' THEN user_name END));
 
 -- ----------------------------
