@@ -141,13 +141,70 @@ curl -fsS https://ems.yunhanxx.com/api/health
 
 > ⚠ 若该服务器**以前部署过 EMS**（`yunhan_ems` 库已含 `ems_project` 表），`ensure-ems-db.sh` 会跳过导入，`03_yunhan_ems_schema.sql` 里后加的种子（如 6 条内置协议驱动）**不会自动进库**。处理办法见第 9 节「旧库补种子」。
 
-### 第 4 步：导入两个体验场景
+### 第 4 步：导入两个体验场景（`EMS 场景导入` workflow）
 
-推荐走 Actions：`Actions → EMS 场景导入 → Run workflow`（等价于服务器 `deploy` 执行 `cd /opt/yunhan-deploy && bash scripts/ems-seed.sh`）。
+**做什么**：把养殖场（`DEMO-FARM`）与光储充园区（`DEMO-PV-ESS-EV`）两个体验场景写进共享 PG（`yunhan_ems`）和 TDengine，并把生成的项目 ID 回填到服务器 `.env`，供第 5 步的模拟器对接。
 
-做三件事：一次性 Python 容器连共享 PG + TDengine 执行 `demo.py create --scenario farm-energy` 与 `pv-ess-ev-park`（13 + 10 台设备、历史时序、阈值联动策略种子）→ 按 `project_code` 读回 `DEMO-FARM` / `DEMO-PV-ESS-EV` 的 `project_id` 写回 `.env`（`EMS_FARM_PROJECT_ID` / `EMS_PGE_PROJECT_ID`）→ 若模拟器已部署则重启 `sim-farm` / `sim-pge` 加载新项目 ID；尚未部署则跳过重启（第 5 步会直接用新 ID 启动）。脚本可重复执行（同场景先删后建）。
+**前置（缺一不可，按顺序确认）**：
 
-> 场景定义来自 `Deploy yunhan-ems` 同步的最新 `deploy/demo`（`/opt/yunhan-deploy/state/ems-src/deploy/demo`）。若演示场景本身有改动（例如项目显示名、新增设备/测点），重跑一次 **Deploy yunhan-ems**（同步场景脚本）再跑 **EMS 场景导入** 即可，无需登录服务器 `git pull`。注意 `demo.py create` 会**先删后建**同场景演示项目，因此 `project_id` 会变，脚本已负责回写 `.env` 并在模拟器已部署时重启容器。
+1. 第 3 步 **Deploy yunhan-ems** 已成功（服务器存在 `state/yunhan-ems.current`，且 `yunhan-ems-api` / `yunhan-ems-tdengine` 为 healthy）。
+2. **Deploy yunhan-ems** 已把场景脚本同步到服务器 `/opt/yunhan-deploy/state/ems-src/deploy/demo/`（`demo.py`、`scenarios.py`）。
+3. **Sync Base Images** 已把 `python:3.13-slim` 同步到 TCR（脚本要起一次性 python 容器）。
+4. 服务器 `.env` 已填 `EMS_JWT_SECRET / EMS_CHANNEL_SECRET / EMS_KEY_WRAP_SECRET`（2.3 节），且 EMS 仍是初始账号 `admin / admin123`、`ENFORCE_INITIAL_PASSWORD_CHANGE=false`（脚本用 `admin / admin123` 登录后端做能耗重算；即使登录失败，场景数据仍会创建，只是跳过重算并打印提示）。
+
+**怎么执行（不需要填任何参数）**：
+
+GitHub → **Actions** → 左侧 **`EMS 场景导入`** → 右上 **Run workflow** → 分支保持 `main` → 点绿色 **Run workflow**。
+
+- 该 workflow **没有输入项**，点开直接运行即可。
+- 耗时约 3–10 分钟（拉 python 镜像、安装 `psycopg2`、生成 45 天历史时序、调用两次后端重算）；期间与部署脚本共用服务器锁，若恰好在部署其他应用会排队等待。
+
+**脚本具体做三件事**（服务器 `deploy` 用户执行 `bash scripts/ems-seed.sh`）：
+
+1. 起一次性 python 容器（挂载 `state/ems-src/deploy/demo`，连 `postgres:5432/yunhan_ems` 与 `http://tdengine:6041`），先后执行：
+   `demo.py create --scenario farm-energy` 与 `demo.py create --scenario pv-ess-ev-park`
+   （各建项目/拓扑/设备/测点/策略/工单/产量种子 + 45 天 15 分钟粒度历史时序，并调后端 `/ems/energy/recalc` 生成小时/日能耗）。
+2. 按 `project_code` 读回 `DEMO-FARM` / `DEMO-PV-ESS-EV` 的 `project_id`，写回服务器 `.env` 的 `EMS_FARM_PROJECT_ID` / `EMS_PGE_PROJECT_ID`。
+3. 若 `yunhan-farm-sim` / `yunhan-pge-sim` 容器已存在，用原镜像 tag 重启它们以加载新 `project_id`；**尚未部署时跳过重启**（第 5 步启动时会直接读取新的 `project_id`）。
+
+**怎么判断成功（Actions 日志 `导入体验场景` job 里找这些行）**：
+
+```text
+[ems-seed] 导入养殖场 + 光储充场景 ...
+  已创建 [101] DEMO-FARM  设备 13 台，时序 4 万余行，产量 ... 行，工单 ... 单，重算 OK code=200
+  已创建 [102] DEMO-PV-ESS-EV  设备 10 台，时序 ... 行，... 重算 OK code=200
+[ems-seed] DEMO-FARM=101  DEMO-PV-ESS-EV=102
+[ems-seed] 模拟器尚未部署，跳过重启（随后运行 Deploy EMS Simulators 会直接用新 project_id 启动）
+[ems-seed] 完成
+```
+
+- 企微群会收到 `✅ EMS 场景导入成功：yunhan-ems`。
+- 验证：打开 `https://ems.yunhanxx.com`（`admin / admin123`）→ 项目选择器里依次出现「云瀚智慧养殖场」「云瀚光储充一体化零碳园区」（养殖场 13 台设备、光储充 10 台设备）；首次尚未部署模拟器时实时数据为空属正常，模拟器上线后开始刷新。
+- 可选只读核对（服务器 · deploy）：
+  ```bash
+  docker exec yunhan-postgres psql -U yunhan -d yunhan_ems -c \
+    "select project_id, project_code, project_name from ems_project where project_code like 'DEMO-%' order by project_id"
+  grep -E '^EMS_(FARM|PGE)_PROJECT_ID=' /opt/yunhan-deploy/.env
+  ```
+
+**失败排查**：
+
+| 日志 / 现象 | 原因 | 处理 |
+|---|---|---|
+| `EMS 尚未部署成功（无 state/yunhan-ems.current）` | 第 3 步未做或失败 | 先跑 **Deploy yunhan-ems** |
+| `服务器缺少 scripts/ems-seed.sh` | 服务器脚本未同步 | 先跑 **Deploy Global Config** |
+| `缺少 /opt/yunhan-deploy/state/ems-src/deploy/demo/demo.py` | 场景脚本未同步 | 重跑 **Deploy yunhan-ems** |
+| 拉取 `python:3.13-slim` 失败 / `pull access denied` | TCR 无该镜像 | 跑 **Sync Base Images**，并确认 TCR 有 `python` 仓库 |
+| `无法连接数据库` / `... 无 ems_project` | `yunhan_ems` 库或表未建好 | 重跑 **Deploy yunhan-ems**（`ensure-ems-db.sh` 幂等导表） |
+| `project_code 全局唯一，请换一套编码` | `DEMO-FARM` 等编码已被其他租户占用 | 清理占用租户的同名演示项目（`demo.py delete --yes`）后重导 |
+| `! 登录后端失败（跳过后端重算）` | admin 密码不是 `admin123` 或开启了强制改密 | 演示环境保持 `admin / admin123` + `ENFORCE_INITIAL_PASSWORD_CHANGE=false`，改回后重跑本步补齐小时/日能耗 |
+| 任务超时或网络中断 | 首次拉镜像/重算较慢 | 直接重跑本步即可（幂等） |
+
+**重复执行与更新场景**：
+
+- 可反复执行：`demo.py create` 对同场景**先删后建**，不会产生重复项目，但 `project_id` 会变；脚本自动回写 `.env` 并在模拟器已部署时重启容器，无需人工干预。
+- 场景定义来自 `Deploy yunhan-ems` 同步的最新 `deploy/demo`（`/opt/yunhan-deploy/state/ems-src/deploy/demo`）。若改了场景（项目显示名、新增设备/测点），先重跑 **Deploy yunhan-ems** 同步脚本，再跑 **EMS 场景导入**；不需要登录服务器 `git pull`。
+- 若服务器 `.env` 自定义了 `EMS_SRC_DIR`，需自行保证 `${EMS_SRC_DIR}/deploy/demo/demo.py` 存在（默认不需要改）。
 
 ### 第 5 步：Deploy EMS Simulators
 

@@ -2,12 +2,14 @@ name: EMS 场景导入
 
 # 导入 EMS 两个真实体验场景（养殖场 + 光储充）到服务器共享 PG / TDengine，并把得到的
 # project_id 回填到服务器 .env，随后重启已部署的模拟器容器（尚未部署时跳过重启）。
-# 触发：仅手动（GitHub → Actions → 本 workflow → Run workflow）。
-# 前置：
+# 触发：仅手动（GitHub → Actions → 本 workflow → Run workflow，无输入参数，直接运行）。
+# 前置（缺一不可，详见 docs/yunhan-ems上线手册.md 第 4 步）：
 #   1) Deploy Global Config 已同步 scripts/ems-seed.sh 与 initdb；
 #   2) Deploy yunhan-ems 已部署成功并同步场景脚本到服务器 /opt/yunhan-deploy/state/ems-src/deploy/demo；
-#   3) 服务器 .env 已填 EMS_* 变量；TCR 已存在 yunhan/python:3.13-slim 基础镜像（Sync Base Images）。
-# 说明：脚本可重复执行；同场景已存在会先删后建，project_id 会变并回写 .env。
+#   3) 服务器 .env 已填 EMS_* 变量；TCR 已存在 python:3.13-slim（Sync Base Images）；
+#   4) EMS 保持 admin/admin123 且 ENFORCE_INITIAL_PASSWORD_CHANGE=false（用于后端能耗重算，失败仅跳过重算）。
+# 说明：脚本可重复执行；同场景已存在会先删后建，project_id 会变并回写 .env、按需重启模拟器。
+# 耗时：约 3–10 分钟（首次拉 python 镜像 + 生成 45 天历史时序 + 两次后端 recalc），故超时放宽到 60 分钟。
 on:
   workflow_dispatch:
 
@@ -22,7 +24,7 @@ jobs:
   seed:
     name: 导入体验场景
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     environment: production
     steps:
       - name: 配置 SSH
