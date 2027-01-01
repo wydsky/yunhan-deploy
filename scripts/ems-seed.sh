@@ -45,9 +45,11 @@ TD_URL="http://tdengine:6041"
 # demo.py 的 create 重算步骤会以 admin/admin123 登录后端调 /ems/energy/recalc，
 # 因此演示环境需保持 ENFORCE_INITIAL_PASSWORD_CHANGE=false 且 admin 初始口令为 admin123。
 run_demo() {
+  # 挂载点保持 deploy/demo 三层深度：demo.py 顶部用 Path(__file__).resolve().parents[2]
+  # 定位仓库根（projects/yunhan-ems），只有 2 层的 /demo 会抛 IndexError。
   docker run --rm --network yunhan-net \
-    -v "${EMS_SRC}/deploy/demo:/demo:ro" \
-    -w /demo \
+    -v "${EMS_SRC}/deploy/demo:/src/deploy/demo:ro" \
+    -w /src/deploy/demo \
     -e "PG_URL=${PG_URL}" -e "TD_URL=${TD_URL}" \
     -e "TD_USER=${TD_USER}" -e "TD_PASS=${TD_PASS}" -e "TD_DB=${TD_DB}" \
     "${PYTHON_IMG}" sh -c '
