@@ -13,6 +13,11 @@ on:
         description: '要同步的官方镜像（空格分隔，name:tag；留空用默认）'
         required: false
         default: 'postgres:17-alpine redis:7-alpine alpine:3.20 tdengine/tdengine:3.3.6.0 python:3.13-slim'
+      force:
+        description: '强制重推（默认 false：TCR 中已存在的 tag 自动跳过，便于续传剩余镜像）'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: sync-base-images
@@ -25,7 +30,9 @@ jobs:
   sync:
     name: 同步基础镜像到 TCR
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # tdengine / python 等镜像体积大，拉取 + 推送在 GitHub 托管 runner 上可能较慢；
+    # 30 分钟会在推送中途被取消（日志结尾 Error: The operation was canceled.），这里放宽到 90 分钟。
+    timeout-minutes: 90
     steps:
       - name: 登录腾讯云 TCR（ccr.ccs.tencentyun.com）
         env:
@@ -41,8 +48,12 @@ jobs:
         env:
           IMAGES: ${{ inputs.images || 'postgres:17-alpine redis:7-alpine alpine:3.20 tdengine/tdengine:3.3.6.0 python:3.13-slim' }}
           DEST: ccr.ccs.tencentyun.com/yunhan
+          FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
+          # 已推送成功的镜像默认跳过（TCR 里能查到 tag），重复执行 / 超时后重跑只补缺失的，不用从头再推一遍
+          SKIP_EXISTING=1
+          [ "${FORCE:-false}" = "true" ] && SKIP_EXISTING=0
           # docker push 在失败/重试时会把每层状态刷成 "Unavailable" 刷屏；支持时用 --quiet 只看结果与真实错误
           PUSH_FLAGS=()
           if docker push --help 2>&1 | grep -q -- '--quiet'; then
@@ -61,7 +72,11 @@ jobs:
               src="docker.io/library/${name}:${tag}"
               dst="${DEST}/${name}:${tag}"
             fi
-            echo "==> 同步 ${src} -> ${dst}"
+            if [ "$SKIP_EXISTING" = "1" ] && docker manifest inspect "${dst}" >/dev/null 2>&1; then
+              echo "==> 已存在，跳过 ${dst}"
+              continue
+            fi
+            echo "==> 同步 ${src} -> ${dst}（开始于 $(date -u +%H:%M:%S) UTC）"
             for attempt in 1 2 3; do
               if docker pull --platform linux/amd64 "${src}"; then break; fi
               if [ "$attempt" -eq 3 ]; then
@@ -71,12 +86,14 @@ jobs:
               sleep 5
             done
             docker tag "${src}" "${dst}"
+            echo "==> 推送 ${dst}（开始于 $(date -u +%H:%M:%S) UTC，大镜像可能需要 10~30 分钟）"
             if ! docker push "${PUSH_FLAGS[@]}" "${dst}"; then
               echo "!! 推送 ${dst} 失败（各层 Unavailable = 上传被仓库拒绝）：" >&2
               echo "   1) 确认 TCR 控制台「yunhan」命名空间下已创建仓库 ${name}（个人版不会自动建库）" >&2
               echo "   2) 确认 Secrets TCR_USERNAME / TCR_PASSWORD 与该命名空间权限一致" >&2
               exit 1
             fi
+            echo "==> 已推送 ${dst}（完成于 $(date -u +%H:%M:%S) UTC）"
           done
           echo "==> 基础镜像同步完成"
 
