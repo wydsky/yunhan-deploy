@@ -691,7 +691,9 @@ services:
   # 两个体验场景的模拟器 Web 操作台（headless，--auto-connect 对接 EMS）
   #   共用同一镜像 yunhan-ems-simulator，靠环境变量区分场景 / 项目 / 网关 / 端口；
   #   容器入口 apps/yunhan-ems-simulator/entrypoint.sh 把环境变量拼成 ems-sim web 参数。
-  #   --ems 走内网 http://ems-web:80（反代 /api/ 与 /ws/ 到 ems-api），不经公网。
+  #   --ems 走内网 http://ems-web:80/api（ems-web 的 nginx 只把 /api/、/prod-api/、/ws/ 反代到 ems-api，
+  #   并剥掉前缀；漏写 /api 时 POST /login 会落到 SPA 静态 location，nginx 直接回 405 Not Allowed）。
+  #   模拟器 sim-uplink 的 endpoint 原样拼接（见 endpoint_keeps_api_prefix 单测），不会自动补前缀。
   # ===========================================================================
   sim-farm:
     image: ${IMAGE_REGISTRY:?IMAGE_REGISTRY 未设置}/yunhan-ems-simulator:${IMAGE_TAG:?IMAGE_TAG 未设置（deploy.sh 会传入）}
@@ -704,7 +706,7 @@ services:
       SIM_WEB_PASSWORD: ${SIM_WEB_PASSWORD:-admin123}
       SIM_SCENARIO: templates/scenarios/demo_farm_energy.yaml
       SIM_GATEWAY_ID: LC-EGW-FARM-01
-      SIM_EMS: http://ems-web:80
+      SIM_EMS: http://ems-web:80/api
       SIM_USERNAME: ${EMS_SEED_USER:-admin}
       SIM_PASSWORD: ${EMS_SEED_PASSWORD:-admin123}
       SIM_TENANT_ID: "1"
@@ -738,7 +740,7 @@ services:
       SIM_WEB_PASSWORD: ${SIM_WEB_PASSWORD:-admin123}
       SIM_SCENARIO: templates/scenarios/demo_pv_ess_ev_park.yaml
       SIM_GATEWAY_ID: LC-EGW-PGE-01
-      SIM_EMS: http://ems-web:80
+      SIM_EMS: http://ems-web:80/api
       SIM_USERNAME: ${EMS_SEED_USER:-admin}
       SIM_PASSWORD: ${EMS_SEED_PASSWORD:-admin123}
       SIM_TENANT_ID: "1"

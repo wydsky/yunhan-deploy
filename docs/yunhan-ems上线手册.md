@@ -210,7 +210,9 @@ GitHub → **Actions** → 左侧 **`EMS 场景导入`** → 右上 **Run workfl
 
 > 前置：`farm-sim.yunhanxx.com` 与 `pge-sim.yunhanxx.com` 的 A 记录已解析到服务器（`nslookup farm-sim.yunhanxx.com` 返回本机 IP）。域名未解析会导致首次证书签发失败，部署直接报错回滚（不会留下半启动容器）。
 
-`Actions → Deploy EMS Simulators → Run workflow`（`ref` 默认 `main`）。构建 `yunhan-ems-simulator` 镜像并部署 `yunhan-farm-sim`、`yunhan-pge-sim` 两个容器，`--auto-connect` 走内网 `http://ems-web:80` 自举：登录 EMS → 建网关 → 签发网关密钥 → 连 WS 下行 → 周期上行。
+`Actions → Deploy EMS Simulators → Run workflow`（`ref` 默认 `main`）。构建 `yunhan-ems-simulator` 镜像并部署 `yunhan-farm-sim`、`yunhan-pge-sim` 两个容器，`--auto-connect` 走内网 `http://ems-web:80/api` 自举：登录 EMS → 建网关 → 签发网关密钥 → 连 WS 下行 → 周期上行。
+
+> `SIM_EMS` 必须带 `/api` 后缀：ems-web 容器里的 nginx 只把 `/api/`、`/prod-api/`、`/ws/` 反代给 `ems-api:8090` 并剥掉前缀，其余路径全交给前端静态资源（SPA fallback）。模拟器上行客户端对 endpoint 原样拼接，不会自动补 `/api`。
 
 验证：打开 `https://farm-sim.yunhanxx.com` 与 `https://pge-sim.yunhanxx.com`（`admin / admin123`，以 `SIM_WEB_PASSWORD` 为准），确认设备清单、上行上报、最近下行指令有记录；EMS 对应项目下能看到设备与实时数据。
 
@@ -219,6 +221,7 @@ GitHub → **Actions** → 左侧 **`EMS 场景导入`** → 右上 **Run workfl
 | 日志现象 | 原因 | 处理 |
 |---|---|---|
 | `DNS problem: NXDOMAIN looking up A for farm-sim…`，随后 `cannot load certificate`、`nginx -t 失败` | 该子域名没有 A 记录；证书签发失败后脚本已自动撤销站点链接 | DNS 添加 `farm-sim` / `pge-sim` 两条 A 记录指向服务器公网 IP，`nslookup` 确认后重跑本 workflow（无需先跑 Setup SSL） |
+| 模拟器控制台顶部 `SSE 订阅失败 / 台账自举失败：登录失败，HTTP 405 Method Not Allowed … nginx` | compose 里 `SIM_EMS` 少了 `/api` 后缀（写成 `http://ems-web:80`），`POST /login` 命中 ems-web 的 SPA 静态 location，nginx 对 POST 回 405 | `Deploy Global Config` 同步最新 compose（`SIM_EMS=http://ems-web:80/api`）后，`IMAGE_TAG=<当前tag> docker compose up -d --force-recreate sim-farm sim-pge`，或重跑 `Deploy EMS Simulators` |
 | `failed to resolve reference …/yunhan-ems-api:<模拟器tag>: not found`（`compose-up` 失败） | 旧版 compose 里 `sim-farm`/`sim-pge` 声明了 `depends_on: ems-web`，compose 会拿模拟器的 tag 去拉 EMS 镜像（两者 tag 不同） | 先跑 `Deploy Global Config` 同步 compose（已移除该依赖，改为由部署顺序 + 同网络 `ems-web` 解析保证），再重跑本 workflow |
 
 ### 手工部署 / 回滚备选
@@ -496,6 +499,8 @@ bash scripts/resource-report.sh               # CPU / 内存 / 磁盘 / 容器�
 | 安全组 | 22 对 0.0.0.0 | 22 限固定 IP；80/443 按需 |
 | 租户隔离 | `EMS_DEPLOYMENT_MODE=saas` | 私有化部署设 `private` 并理解「仅项目隔离」 |
 | 备份 | 仅本机 | 至少加一份异地/对象存储 |
+
+> ⚠️ `EMS_CAPTCHA_ENABLED=true` 同时会影响 `sim-farm` / `sim-pge`：模拟器的 `--auto-connect` 用服务账号登录 EMS 时**不携带验证码**（`sim-uplink` 的 `login()` 固定 `code: null`），验证码一开，模拟器会卡在「登录失败：验证码错误」。模拟器是演示用组件，正式环境通常不再部署；若要保留，须保持验证码关闭或改为不自动登录。
 
 ## 10. 附录
 
