@@ -715,9 +715,10 @@ services:
       - "127.0.0.1:${FARM_SIM_PORT:-10086}:80"
     networks:
       - yunhan-net
-    depends_on:
-      ems-web:
-        condition: service_healthy
+    # 注意：此处不能 depends_on ems-web —— 模拟器（yunhan-ems-simulator:模拟器tag）与
+    #       EMS（yunhan-ems-api/web:EMS tag）由不同 workflow 各自部署、镜像 tag 不同，
+    #       声明依赖会让 `docker compose up sim-farm` 拿模拟器 tag 去拉 yunhan-ems-api 而 not found。
+    #       EMS 必须先由 Deploy yunhan-ems 部署（同网络 yunhan-net 内按服务名 ems-web 可达）。
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/login || exit 1"]
       interval: 15s
@@ -748,9 +749,7 @@ services:
       - "127.0.0.1:${PGE_SIM_PORT:-10087}:80"
     networks:
       - yunhan-net
-    depends_on:
-      ems-web:
-        condition: service_healthy
+    # 同 sim-farm：不声明 depends_on ems-web（镜像 tag 不同，见 sim-farm 注释）
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/login || exit 1"]
       interval: 15s

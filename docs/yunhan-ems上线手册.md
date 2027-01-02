@@ -214,6 +214,13 @@ GitHub → **Actions** → 左侧 **`EMS 场景导入`** → 右上 **Run workfl
 
 验证：打开 `https://farm-sim.yunhanxx.com` 与 `https://pge-sim.yunhanxx.com`（`admin / admin123`，以 `SIM_WEB_PASSWORD` 为准），确认设备清单、上行上报、最近下行指令有记录；EMS 对应项目下能看到设备与实时数据。
 
+首次部署常见报错：
+
+| 日志现象 | 原因 | 处理 |
+|---|---|---|
+| `DNS problem: NXDOMAIN looking up A for farm-sim…`，随后 `cannot load certificate`、`nginx -t 失败` | 该子域名没有 A 记录；证书签发失败后脚本已自动撤销站点链接 | DNS 添加 `farm-sim` / `pge-sim` 两条 A 记录指向服务器公网 IP，`nslookup` 确认后重跑本 workflow（无需先跑 Setup SSL） |
+| `failed to resolve reference …/yunhan-ems-api:<模拟器tag>: not found`（`compose-up` 失败） | 旧版 compose 里 `sim-farm`/`sim-pge` 声明了 `depends_on: ems-web`，compose 会拿模拟器的 tag 去拉 EMS 镜像（两者 tag 不同） | 先跑 `Deploy Global Config` 同步 compose（已移除该依赖，改为由部署顺序 + 同网络 `ems-web` 解析保证），再重跑本 workflow |
+
 ### 手工部署 / 回滚备选
 
 ```bash
