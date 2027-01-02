@@ -110,11 +110,34 @@ ensure_one() {
   if [ -f "$cert" ]; then
     echo "==> 证书已存在，跳过签发：${cert}"
   else
+    # 签发前预检 DNS：域名无 A 记录时 certbot 必报 NXDOMAIN（且消耗 Let's Encrypt 失败配额），
+    # 这里直接拦截并给出中文提示，避免误导为 nginx/防火墙问题。
+    local resolved=""
+    if command -v getent >/dev/null 2>&1; then
+      resolved="$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' | sed 's/ $//' || true)"
+    elif command -v dig >/dev/null 2>&1; then
+      resolved="$(dig +short A "$domain" 2>/dev/null | grep -E '^[0-9.]+$' | sort -u | tr '\n' ' ' | sed 's/ $//' || true)"
+    else
+      resolved="__skip__"
+    fi
+    if [ -z "$resolved" ]; then
+      echo "!! ${domain} 无法解析（DNS 查不到 A 记录，NXDOMAIN）。" >&2
+      echo "   请在域名解析控制台添加记录：  类型 A   主机记录 <子域名前缀>   记录值 <服务器公网 IP>" >&2
+      echo "   生效后用 nslookup ${domain} 确认，再重试；本次未调用 certbot，也未改动 nginx 站点配置。" >&2
+      return 1
+    fi
+    [ "$resolved" = "__skip__" ] || echo "    域名解析：${domain} → ${resolved}"
     echo "==> 使用 webroot 签发证书：${domain}"
-    certbot certonly --webroot -w /var/www/certbot \
+    if ! certbot certonly --webroot -w /var/www/certbot \
       -d "$domain" \
       --email "$EMAIL" \
-      --agree-tos --no-eff-email --non-interactive
+      --agree-tos --no-eff-email --non-interactive; then
+      echo "!! certbot 签发失败：${domain}" >&2
+      echo "   若报 NXDOMAIN：DNS 记录未生效（刚加的记录需等几分钟，或解析到了其他主机）" >&2
+      echo "   若报 403/连接失败：本机 80 端口未放行或被拦截（确认安全组与 nginx 运行中）" >&2
+      echo "   若报 rate limit：Let's Encrypt 失败次数超限，需等待 1 小时后重试" >&2
+      return 1
+    fi
   fi
 
   local had_link=0 prev_target=""
